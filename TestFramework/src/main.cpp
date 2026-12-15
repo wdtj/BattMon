@@ -1,21 +1,35 @@
+/**
+ * @file
+ * @brief Feather bench diagnostics for its display, buttons, and carrier ADC.
+ * @details Reports raw ADC readings and calculated electrical values over serial
+ * and on the TFT. Counts debounced presses of D0, D1, and D2.
+ */
+
 #include <Arduino.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <Wire.h>
 
-namespace {
-constexpr uint8_t adcAddress = 0x48;
-constexpr uint8_t conversionRegister = 0;
-constexpr uint8_t configRegister = 1;
-constexpr uint16_t startOrReady = 0x8000;
-// Single-ended A0, +/-4.096 V, single shot, 128 SPS, comparator disabled.
-constexpr uint16_t baseConfig = 0x4383;
-constexpr float voltsPerCount = 0.000125f;
-constexpr uint32_t sampleIntervalMs = 1000;
+#include "../../Common/BattMonAdc.h"
 
+namespace {
+using namespace battmon;
+/** @brief Time in milliseconds between ADC diagnostics. */
+constexpr uint32_t sampleIntervalMs = 1000;
+#ifdef BATTMON_A0_ONLY
+constexpr bool hallOnly = true;
+#else
+constexpr bool hallOnly = false;
+#endif
+constexpr int samplesPerReport = 100;
+
+/** @brief Driver bound to the Feather's built-in TFT control pins. */
 Adafruit_ST7789 tft(TFT_CS, TFT_DC, TFT_RST);
+
+/** @brief Off-screen RGB565 buffer in the TFT's landscape orientation. */
 GFXcanvas16 screen(240, 135);
 
+/** @brief GPIO polarity and press count with debounce timing in milliseconds. */
 struct Button {
     uint8_t pin;
     uint8_t pressedLevel;
@@ -25,55 +39,56 @@ struct Button {
     unsigned count;
 };
 
+/** @brief D0 is active low. D1 and D2 are active high. */
 Button buttons[] = {{0, LOW, false, false, 0, 0},
                     {1, HIGH, false, false, 0, 0},
                     {2, HIGH, false, false, 0, 0}};
 
+/** @brief Distinguishes no address response from a failed or complete sample. */
 enum class AdcStatus { Missing, Error, Ok };
+
+/** @brief Result of the most recent ADC sampling attempt. */
 AdcStatus adcStatus = AdcStatus::Missing;
+
+/** @brief Signed counts for the standard three-channel bench test. */
 int16_t codes[3] = {};
+
+struct HallBatch {
+    float mean;
+    int16_t low;
+    int16_t high;
+    uint32_t elapsedMs;
+};
+HallBatch hall = {};
+
+bool updateButtons(uint32_t now);
+
+/** @brief Publish only complete batches of consecutive A0 conversions. */
+AdcStatus sampleHall() {
+    const uint32_t start = millis();
+    int32_t sum = 0;
+    int16_t low = INT16_MAX;
+    int16_t high = INT16_MIN;
+    for (int i = 0; i < samplesPerReport; ++i) {
+        int16_t code;
+        if (!readChannel(0, code)) {
+            return AdcStatus::Error;
+        }
+        sum += code;
+        if (code < low) low = code;
+        if (code > high) high = code;
+        updateButtons(millis());
+    }
+    hall = {static_cast<float>(sum) / samplesPerReport, low, high, millis() - start};
+    return AdcStatus::Ok;
+}
+
+/** @brief Whether the I2C bus initialized successfully in setup. */
 bool busReady = false;
 
-bool readRegister(uint8_t reg, uint16_t& value) {
-    Wire.beginTransmission(adcAddress);
-    Wire.write(reg);
-    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(adcAddress, uint8_t{2}) != 2) {
-        return false;
-    }
-    value = static_cast<uint16_t>(Wire.read()) << 8;
-    value |= Wire.read();
-    return true;
-}
-
-bool readChannel(uint8_t channel, int16_t& code) {
-    const uint16_t config = startOrReady | baseConfig | (uint16_t{channel} << 12);
-    Wire.beginTransmission(adcAddress);
-    Wire.write(configRegister);
-    Wire.write(static_cast<uint8_t>(config >> 8));
-    Wire.write(static_cast<uint8_t>(config));
-    if (Wire.endTransmission() != 0) {
-        return false;
-    }
-
-    const uint32_t startedAt = millis();
-    while (millis() - startedAt < 25) {
-        delay(1);
-        uint16_t status;
-        if (!readRegister(configRegister, status) || (status & 0x7fff) != (config & 0x7fff)) {
-            return false;
-        }
-        if (status & startOrReady) {
-            uint16_t raw;
-            if (!readRegister(conversionRegister, raw)) {
-                return false;
-            }
-            code = static_cast<int16_t>(raw);
-            return true;
-        }
-    }
-    return false;
-}
-
+/**
+ * @brief Probes the ADC and collects either an A0 batch or the standard A0/A1/A2 readings.
+ */
 AdcStatus sampleAdc() {
     if (!busReady) {
         return AdcStatus::Error;
@@ -83,6 +98,9 @@ AdcStatus sampleAdc() {
     if (probe != 0) {
         return probe == 2 ? AdcStatus::Missing : AdcStatus::Error;
     }
+    if (hallOnly) {
+        return sampleHall();
+    }
     for (uint8_t channel = 0; channel < 3; ++channel) {
         if (!readChannel(channel, codes[channel])) {
             return AdcStatus::Error;
@@ -91,6 +109,7 @@ AdcStatus sampleAdc() {
     return AdcStatus::Ok;
 }
 
+/** @return The display label for the most recent ADC status. */
 const char* adcMessage() {
     switch (adcStatus) {
         case AdcStatus::Missing: return "No ADC at 0x48";
@@ -99,24 +118,79 @@ const char* adcMessage() {
     }
 }
 
+/**
+ * @brief Prints signed current in amps using the bench calibration.
+ * @param[out] output Serial port or TFT canvas for the diagnostic text.
+ * @details Positive current means charging. The A0-only test cannot validate the supply.
+ */
+void printCurrent(Print& output) {
+    const float hallCode = hallOnly ? hall.mean : codes[0];
+    const float hallVoltage = hallCode * voltsPerCount;
+    bool valid = adcStatus == AdcStatus::Ok;
+    if (!hallOnly) {
+        const float sensorSupply = codes[2] * voltsPerCount / sensorSupplyDivider;
+        valid = valid && sensorSupply >= 4.75f && sensorSupply <= 5.25f;
+    }
+    // The ±100 A sensor stays near 1.5 V after the carrier divider.
+    // Leave margin around its nominal 1.125–1.875 V output span.
+    if (!valid || hallVoltage < 1.0f || hallVoltage > 2.0f) {
+        output.println("Current: -- A");
+        return;
+    }
+
+    const float current = (currentZeroCounts - hallCode) / currentCountsPerAmp;
+    output.printf("Current: %+.2f A\n", current);
+}
+
+/**
+ * @brief Prints battery terminal voltage after applying the A1 divider ratio.
+ * @param[out] output Serial port or TFT canvas for the diagnostic text.
+ * @details An unsuccessful ADC sample displays voltage as unavailable.
+ */
+void printBatteryVoltage(Print& output) {
+    if (adcStatus != AdcStatus::Ok) {
+        output.println("VBAT: -- V");
+        return;
+    }
+
+    const float batteryVoltage = codes[1] * voltsPerCount * batteryDividerRatio;
+    output.printf("VBAT: %.2f V\n", batteryVoltage);
+}
+
+/** @brief Draws the latest ADC diagnostics and button counts on the TFT. */
 void drawScreen() {
     screen.fillScreen(ST77XX_BLACK);
-    screen.setCursor(6, 6);
+    screen.setCursor(6, 2);
     screen.setTextColor(ST77XX_CYAN);
-    screen.println("BattMon bench");
+    screen.println(hallOnly ? "BattMon A0 only" : "BattMon bench");
     screen.setTextColor(adcStatus == AdcStatus::Ok ? ST77XX_GREEN : ST77XX_YELLOW);
     screen.println(adcMessage());
     screen.setTextColor(ST77XX_WHITE);
-    if (adcStatus == AdcStatus::Ok) {
+    if (hallOnly && adcStatus == AdcStatus::Ok) {
+        screen.printf("Mean %d: %.2f\n", samplesPerReport, hall.mean);
+        screen.printf("Range %d..%d\n", hall.low, hall.high);
+        screen.printf("A0 %.6f V\n", hall.mean * voltsPerCount);
+    } else if (adcStatus == AdcStatus::Ok) {
         for (uint8_t channel = 0; channel < 3; ++channel) {
             screen.printf("A%u %+.4f V\n", channel, codes[channel] * voltsPerCount);
         }
     }
-    screen.setCursor(6, 108);
+    printCurrent(screen);
+    if (hallOnly) {
+        screen.println("Supply unchecked");
+    } else {
+        printBatteryVoltage(screen);
+    }
+    screen.setCursor(6, 118);
     screen.printf("D0:%u D1:%u D2:%u", buttons[0].count, buttons[1].count, buttons[2].count);
     tft.drawRGBBitmap(0, 0, screen.getBuffer(), screen.width(), screen.height());
 }
 
+/**
+ * @brief Debounces GPIO transitions and logs each newly confirmed press.
+ * @param[in] now Arduino uptime in milliseconds.
+ * @return True when one or more counters changed and the display needs a redraw.
+ */
 bool updateButtons(uint32_t now) {
     bool changed = false;
     for (auto& button : buttons) {
@@ -137,6 +211,7 @@ bool updateButtons(uint32_t now) {
 }
 }  // namespace
 
+/** @brief Initializes serial diagnostics, the button GPIOs, the TFT, and the I2C bus. */
 void setup() {
     Serial.begin(115200);
     for (const auto& button : buttons) {
@@ -157,7 +232,9 @@ void setup() {
     Wire.setTimeOut(20);
 }
 
+/** @brief Start each report at least a second apart, allowing longer for slow batches. */
 void loop() {
+    // Backdate the initial poll so the first loop takes a sample immediately.
     static uint32_t lastSample = millis() - sampleIntervalMs;
     const uint32_t now = millis();
     bool redraw = updateButtons(now);
@@ -165,11 +242,19 @@ void loop() {
         lastSample = now;
         adcStatus = sampleAdc();
         Serial.println(adcMessage());
-        if (adcStatus == AdcStatus::Ok) {
+        if (hallOnly && adcStatus == AdcStatus::Ok) {
+            Serial.printf("A0: n=%d mean=%.2f min=%d max=%d volts=%.6f ms=%lu (supply unchecked)\n",
+                          samplesPerReport, hall.mean, hall.low, hall.high,
+                          hall.mean * voltsPerCount, static_cast<unsigned long>(hall.elapsedMs));
+        } else if (adcStatus == AdcStatus::Ok) {
             for (uint8_t channel = 0; channel < 3; ++channel) {
                 Serial.printf("A%u: %d counts, %+.4f V\n", channel, codes[channel],
                               codes[channel] * voltsPerCount);
             }
+        }
+        printCurrent(Serial);
+        if (!hallOnly) {
+            printBatteryVoltage(Serial);
         }
         redraw = true;
     }

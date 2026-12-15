@@ -1,17 +1,18 @@
-# battmon_app
+# BattMon for Android
 
-A new Flutter project.
+From this directory, run `flutter build apk --debug`. The debug APK is at
+`build/app/outputs/flutter-apk/app-debug.apk`. With an Android phone connected
+and USB debugging authorized, `flutter run` builds and installs it.
 
-## Getting Started
+1. Wake the Feather if its display is asleep. Then hold **D2** for three
+   seconds to open pairing and display its `BattMon-XXXX` identifier.
+2. Open BattMon on Android, allow Bluetooth access, and tap **Find BattMon**.
+   Select the identifier that matches the TFT.
+3. If Android requests a code, enter the six digits shown on the TFT. The app
+   reads the latest sample and receives updates at the firmware's polling interval.
+4. Tap **Disconnect**, then select the same Feather to reconnect using the
+   saved Bluetooth bond.
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+The monitor displays battery voltage, signed current and power, charge
+direction, estimated charge, and estimated hours to reserve. Readings are
+marked stale on disconnect or after 75 seconds without an update.

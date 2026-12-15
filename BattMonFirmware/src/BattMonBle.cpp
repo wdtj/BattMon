@@ -1,0 +1,448 @@
+/** @file
+ *  @brief GATT service, report publication, and authenticated connection lifecycle.
+ */
+
+#include "BattMonBle.h"
+
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <atomic>
+#include <esp_mac.h>
+#include <esp_timer.h>
+
+namespace battmonBle {
+namespace {
+constexpr char serviceId[] = "6fc1c0a0-38de-4be4-bc17-c459c77d9960";  ///< Advertised service UUID.
+constexpr char reportId[] = "6fc1c0a1-38de-4be4-bc17-c459c77d9960";  ///< Read and notify characteristic UUID.
+constexpr int64_t secondUs = 1000000;  ///< Microseconds per second.
+constexpr int64_t pairingDurationUs = 120 * secondUs;  ///< Lifetime of one locally opened window.
+/// Time allowed to verify a connection by writing the protected subscription descriptor.
+constexpr int64_t subscribeTimeoutUs = 15 * secondUs;
+/// Extra time to enter a passkey, bounded by the local enrollment deadline.
+constexpr int64_t passkeyTimeoutUs = 60 * secondUs;
+constexpr uint16_t noConnection = UINT16_MAX;  ///< Peer ID before connect and after disconnect.
+
+/**
+ * @brief Number of bytes in a version 1 report.
+ *
+ * The little-endian frame fits one notification at the default ATT MTU.
+ * The Android decoder uses the same layout.
+ *
+ * | Offset | Field |
+ * | ------ | ----- |
+ * | 0 | Protocol version |
+ * | 1 | Bits 0 through 4 mark voltage, current, power, charge and runtime as present. Bit 5 marks an unmeasured gap and bit 6 marks reserve reached. |
+ * | 2 | Charge direction |
+ * | 3 | Reserved |
+ * | 4 | Voltage in millivolts, unsigned 16-bit |
+ * | 6 | Current in hundredths of an ampere, signed 16-bit |
+ * | 8 | Power in milliwatts, signed 32-bit |
+ * | 12 | Charge in hundredths of a percent, unsigned 16-bit |
+ * | 14 | Runtime in hundredths of an hour, unsigned 32-bit |
+ */
+constexpr size_t frameSize = 18;
+
+/// Indices shared by the attribute table and Bluedroid's returned handles.
+enum Attribute { Service, Declaration, ReportValue, Subscription, AttributeCount };
+/// An update is ready to submit, awaiting its completion event, or due to retry.
+enum class AttributeUpdate { Idle, Pending, Retry };
+
+char deviceName[16] = "BattMon";  ///< Boot-lifetime name initialized from the Bluetooth MAC.
+
+/// Protects enrollment information shared by the display loop and the Bluetooth task.
+portMUX_TYPE stateLock = portMUX_INITIALIZER_UNLOCKED;
+int64_t pairingDeadlineUs = 0;        ///< Monotonic time when enrollment closes, or zero when canceled.
+uint32_t pairingPasskey = noPasskey;  ///< Display code for the current enrollment attempt.
+uint8_t latestFrame[frameSize]{1};    ///< Latest loop-owned frame. Bluedroid copies it on submission.
+bool reportDirty = false;              ///< Loop-owned flag for a report awaiting submission.
+std::atomic<uint16_t> reportHandle{0};  ///< Callback publishes the handle to the loop once allocated.
+std::atomic<AttributeUpdate> attributeUpdate{AttributeUpdate::Idle};  ///< Coordinates one async update.
+std::atomic<bool> awaitingSubscription{false};  ///< Keep checking the peer until verified or disconnected.
+
+// The native table stores pointers to these byte buffers. Keep them alive for
+// asynchronous registration and fill the 128-bit UUIDs before registering.
+uint16_t primaryUuid = ESP_GATT_UUID_PRI_SERVICE;  ///< Primary service declaration type.
+uint16_t declarationUuid = ESP_GATT_UUID_CHAR_DECLARE;  ///< Characteristic declaration type.
+uint16_t subscriptionUuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;  ///< Subscription descriptor type.
+/// The report characteristic supports reads and notifications.
+uint8_t reportProperties = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+uint8_t serviceUuid[16]{};  ///< Binary service UUID in Bluetooth byte order.
+uint8_t reportUuid[16]{};   ///< Binary report UUID in Bluetooth byte order.
+uint8_t initialFrame[frameSize]{1};  ///< Version 1 with every field unavailable until first publication.
+uint8_t initialSubscription[2]{};   ///< Disabled subscription at registration.
+
+/**
+ * @brief GATT database for protected report reads and per-connection subscriptions.
+ *
+ * Bluedroid handles reads of the committed report. The application handles
+ * the Client Characteristic Configuration Descriptor so each new connection
+ * starts with notifications disabled.
+ */
+const esp_gatts_attr_db_t attributes[] = {
+    {{ESP_GATT_AUTO_RSP}, {2, reinterpret_cast<uint8_t*>(&primaryUuid), ESP_GATT_PERM_READ,
+                          sizeof(serviceUuid), sizeof(serviceUuid), serviceUuid}},
+    {{ESP_GATT_AUTO_RSP}, {2, reinterpret_cast<uint8_t*>(&declarationUuid), ESP_GATT_PERM_READ,
+                          1, 1, &reportProperties}},
+    {{ESP_GATT_AUTO_RSP}, {sizeof(reportUuid), reportUuid, ESP_GATT_PERM_READ_ENC_MITM,
+                          sizeof(initialFrame), sizeof(initialFrame), initialFrame}},
+    {{ESP_GATT_RSP_BY_APP}, {2, reinterpret_cast<uint8_t*>(&subscriptionUuid),
+                            ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
+                            sizeof(initialSubscription), sizeof(initialSubscription), initialSubscription}},
+};
+static_assert(sizeof(attributes) / sizeof(attributes[0]) == AttributeCount, "Invalid GATT table");
+
+// GAP and GATTS events run on the Bluedroid callback task. Only that task owns
+// connection and subscription state, including when it queues notifications.
+uint16_t handles[AttributeCount]{};  ///< Native handles returned at attribute table creation.
+bool serviceStarted = false;       ///< The service can answer GATT discovery once set.
+bool hasReport = false;             ///< The first report commit is complete and advertising can start.
+/// State for the single active link, reset on disconnect.
+struct Peer {
+    uint16_t id = noConnection;         ///< Native connection ID used for GATT responses and reports.
+    esp_bd_addr_t address{};           ///< Remote address used to request physical link teardown.
+    int64_t subscribeDeadlineUs = 0;   ///< Deadline for a descriptor write, or zero once verified.
+    int64_t enrollmentDeadlineUs = 0;  ///< Window captured at passkey display, or zero with no pending bond.
+    bool subscribed = false;           ///< Latest accepted notification setting for this connection.
+};
+Peer peer;  ///< Owned by Bluedroid callbacks.
+
+/** @brief Disable notifications and keep requesting teardown until Bluedroid reports disconnect. */
+void disconnectPeer() {
+    peer.subscribed = false;
+    peer.subscribeDeadlineUs = esp_timer_get_time();
+    awaitingSubscription = true;
+    esp_ble_gap_disconnect(peer.address);
+}
+
+/**
+ * @brief Admit a new bond only when authentication completes in the same local window.
+ *
+ * A previously bonded phone can verify its connection through the protected
+ * subscription descriptor without a new passkey.
+ */
+void handleGap(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* data) {
+    if (peer.id == noConnection) {
+        return;
+    }
+    if (event == ESP_GAP_BLE_PASSKEY_NOTIF_EVT) {
+        const int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&stateLock);
+        const bool windowOpen = now < pairingDeadlineUs;
+        if (windowOpen) {
+            peer.enrollmentDeadlineUs = pairingDeadlineUs;
+            pairingPasskey = data->ble_security.key_notif.passkey;
+        }
+        portEXIT_CRITICAL(&stateLock);
+        if (windowOpen) {
+            peer.subscribeDeadlineUs = now + passkeyTimeoutUs;
+        } else {
+            disconnectPeer();
+        }
+    } else if (event == ESP_GAP_BLE_AUTH_CMPL_EVT && peer.enrollmentDeadlineUs != 0) {
+        const auto& result = data->ble_security.auth_cmpl;
+        const int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&stateLock);
+        const bool accepted = result.success && peer.enrollmentDeadlineUs == pairingDeadlineUs &&
+                              now < pairingDeadlineUs && now < peer.subscribeDeadlineUs;
+        if (peer.enrollmentDeadlineUs == pairingDeadlineUs) {
+            pairingPasskey = noPasskey;
+            if (accepted) {
+                pairingDeadlineUs = 0;
+            }
+        }
+        portEXIT_CRITICAL(&stateLock);
+        peer.enrollmentDeadlineUs = 0;
+        if (accepted) {
+            peer.subscribeDeadlineUs = now + subscribeTimeoutUs;
+        } else {
+            if (result.success) {
+                esp_bd_addr_t bondedAddress;
+                memcpy(bondedAddress, result.bd_addr, sizeof(bondedAddress));
+                esp_ble_remove_bond_device(bondedAddress);
+            }
+            disconnectPeer();
+        }
+    }
+}
+
+void readSubscription(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data) {
+    const auto& request = data.read;
+    if (request.handle != handles[Subscription] || !request.need_rsp) {
+        return;
+    }
+    if (request.offset > sizeof(initialSubscription)) {
+        esp_ble_gatts_send_response(interface, request.conn_id, request.trans_id,
+                                    ESP_GATT_INVALID_OFFSET, nullptr);
+        return;
+    }
+    esp_gatt_rsp_t response{};
+    response.attr_value.handle = request.handle;
+    response.attr_value.offset = request.offset;
+    response.attr_value.len = sizeof(initialSubscription) - request.offset;
+    if (request.offset == 0 && request.conn_id == peer.id && peer.subscribed) {
+        response.attr_value.value[0] = 1;
+    }
+    esp_ble_gatts_send_response(interface, request.conn_id, request.trans_id, ESP_GATT_OK, &response);
+}
+
+/**
+ * @brief Apply an authenticated subscription write to the active connection.
+ *
+ * The characteristic supports notifications. The descriptor accepts 0x0000
+ * to disable them and 0x0001 to enable them.
+ */
+void writeSubscription(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data) {
+    const auto& request = data.write;
+    if (request.handle != handles[Subscription]) {
+        return;
+    }
+    esp_gatt_status_t status = ESP_GATT_OK;
+    if (request.conn_id != peer.id || peer.enrollmentDeadlineUs != 0 ||
+        (peer.subscribeDeadlineUs != 0 && esp_timer_get_time() >= peer.subscribeDeadlineUs)) {
+        status = ESP_GATT_INSUF_AUTHORIZATION;
+    } else if (request.is_prep) {
+        status = ESP_GATT_REQ_NOT_SUPPORTED;
+    } else if (request.offset != 0) {
+        status = ESP_GATT_INVALID_OFFSET;
+    } else if (request.len != 2) {
+        status = ESP_GATT_INVALID_ATTR_LEN;
+    } else if (request.value[0] > 1 || request.value[1] != 0) {
+        status = ESP_GATT_CCC_CFG_ERR;
+    } else {
+        // An accepted write to this MITM-protected descriptor also verifies
+        // a bonded reconnect, which does not need a new passkey event.
+        peer.subscribed = request.value[0] != 0;
+        peer.subscribeDeadlineUs = 0;
+        awaitingSubscription = false;
+    }
+    if (request.need_rsp) {
+        esp_ble_gatts_send_response(interface, request.conn_id, request.trans_id, status, nullptr);
+    }
+}
+
+/**
+ * @brief Handle a report commit on the task that owns the peer state.
+ *
+ * Timeout checks also run through this callback. When the peer is subscribed,
+ * the outgoing frame is copied from the committed GATT value before another
+ * update can begin.
+ */
+void reportUpdated(esp_gatt_if_t interface) {
+    if (!hasReport) {
+        hasReport = true;
+        if (serviceStarted) {
+            BLEDevice::startAdvertising();
+        }
+    }
+    if (peer.id == noConnection) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (peer.subscribeDeadlineUs != 0 &&
+        (now >= peer.subscribeDeadlineUs ||
+         (peer.enrollmentDeadlineUs != 0 && pairingSeconds() == 0))) {
+        disconnectPeer();
+    } else if (peer.subscribed) {
+        const uint8_t* value = nullptr;
+        uint16_t length = 0;
+        if (esp_ble_gatts_get_attr_value(handles[ReportValue], &length, &value) == ESP_GATT_OK &&
+            length == frameSize && value != nullptr) {
+            uint8_t frame[frameSize];
+            memcpy(frame, value, sizeof(frame));
+            esp_ble_gatts_send_indicate(interface, peer.id, handles[ReportValue], sizeof(frame), frame, false);
+        }
+    }
+}
+
+void handleGatts(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_ble_gatts_cb_param_t* data) {
+    switch (event) {
+        case ESP_GATTS_REG_EVT:
+            if (data->reg.status == ESP_GATT_OK) {
+                esp_ble_gatts_create_attr_tab(attributes, interface, AttributeCount, 0);
+            }
+            break;
+        case ESP_GATTS_CREAT_ATTR_TAB_EVT:
+            if (data->add_attr_tab.status == ESP_GATT_OK && data->add_attr_tab.num_handle == AttributeCount) {
+                memcpy(handles, data->add_attr_tab.handles, sizeof(handles));
+                esp_ble_gatts_start_service(handles[Service]);
+                reportHandle = handles[ReportValue];
+            }
+            break;
+        case ESP_GATTS_START_EVT:
+            serviceStarted = data->start.status == ESP_GATT_OK;
+            if (serviceStarted && hasReport) {
+                BLEDevice::startAdvertising();
+            }
+            break;
+        case ESP_GATTS_CONNECT_EVT:
+            if (peer.id != noConnection) {
+                esp_ble_gap_disconnect(data->connect.remote_bda);
+                break;
+            }
+            peer.id = data->connect.conn_id;
+            memcpy(peer.address, data->connect.remote_bda, sizeof(peer.address));
+            peer.subscribeDeadlineUs = esp_timer_get_time() + subscribeTimeoutUs;
+            awaitingSubscription = true;
+            break;
+        case ESP_GATTS_DISCONNECT_EVT:
+            if (data->disconnect.conn_id == peer.id) {
+                peer = Peer{};
+                awaitingSubscription = false;
+                portENTER_CRITICAL(&stateLock);
+                pairingPasskey = noPasskey;
+                portEXIT_CRITICAL(&stateLock);
+                BLEDevice::startAdvertising();
+            }
+            break;
+        case ESP_GATTS_READ_EVT:
+            readSubscription(interface, *data);
+            break;
+        case ESP_GATTS_WRITE_EVT:
+            writeSubscription(interface, *data);
+            break;
+        case ESP_GATTS_SET_ATTR_VAL_EVT:
+            if (data->set_attr_val.attr_handle == handles[ReportValue]) {
+                if (data->set_attr_val.status == ESP_GATT_OK) {
+                    reportUpdated(interface);
+                    attributeUpdate = AttributeUpdate::Idle;
+                } else {
+                    attributeUpdate = AttributeUpdate::Retry;
+                }
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void writeLittleEndian(uint8_t* field, uint32_t value, size_t width) {
+    for (size_t byte = 0; byte < width; ++byte) {
+        field[byte] = static_cast<uint8_t>(value >> (8 * byte));
+    }
+}
+}  // namespace
+
+void begin() {
+    uint8_t address[6]{};
+    esp_read_mac(address, ESP_MAC_BT);
+    snprintf(deviceName, sizeof(deviceName), "BattMon-%02X%02X", address[4], address[5]);
+    BLEDevice::init(deviceName);
+    BLEDevice::setCustomGapHandler(handleGap);
+
+    BLESecurity security;
+    security.setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);
+    security.setCapability(ESP_IO_CAP_OUT);
+    security.setKeySize();
+    security.setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    security.setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    uint8_t requireAuthenticatedPairing = ESP_BLE_ONLY_ACCEPT_SPECIFIED_AUTH_ENABLE;
+    esp_ble_gap_set_security_param(ESP_BLE_SM_ONLY_ACCEPT_SPECIFIED_SEC_AUTH,
+                                   &requireAuthenticatedPairing, sizeof(requireAuthenticatedPairing));
+
+    BLEUUID service(serviceId);
+    BLEUUID report(reportId);
+    memcpy(serviceUuid, service.getNative()->uuid.uuid128, sizeof(serviceUuid));
+    memcpy(reportUuid, report.getNative()->uuid.uuid128, sizeof(reportUuid));
+
+    BLEAdvertisementData advertisement;
+    advertisement.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
+    advertisement.setCompleteServices(service);
+    BLEAdvertisementData scanResponse;
+    scanResponse.setName(deviceName);
+    auto* advertising = BLEDevice::getAdvertising();
+    advertising->setAdvertisementData(advertisement);
+    advertising->setScanResponseData(scanResponse);
+    advertising->setMinInterval(800);  // 500 ms, in 0.625 ms units.
+    advertising->setMaxInterval(1200);
+    BLEDevice::setCustomGattsHandler(handleGatts);
+    if (esp_ble_gatts_app_register(0) != ESP_OK) {
+        Serial.println("Could not register the BattMon BLE service");
+    }
+}
+
+void publish(const Report& report, Direction direction) {
+    uint8_t frame[frameSize]{1, 0, static_cast<uint8_t>(direction), 0};
+    if (isfinite(report.voltage)) {
+        frame[1] |= 1 << 0;
+        writeLittleEndian(frame + 4, lroundf(report.voltage * 1000), 2);
+    }
+    if (isfinite(report.current)) {
+        frame[1] |= 1 << 1;
+        writeLittleEndian(frame + 6, lroundf(report.current * 100), 2);
+    }
+    if (isfinite(report.power)) {
+        frame[1] |= 1 << 2;
+        writeLittleEndian(frame + 8, lroundf(report.power * 1000), 4);
+    }
+    if (isfinite(report.chargePercent)) {
+        frame[1] |= 1 << 3;
+        writeLittleEndian(frame + 12, lround(report.chargePercent * 100), 2);
+    }
+    if (isfinite(report.runtimeHours)) {
+        frame[1] |= 1 << 4;
+        writeLittleEndian(frame + 14, static_cast<uint32_t>(
+            round(fmin(report.runtimeHours * 100, UINT32_MAX))), 4);
+    }
+    if (report.unmeasuredGap) {
+        frame[1] |= 1 << 5;
+    }
+    if (report.reserveReached) {
+        frame[1] |= 1 << 6;
+    }
+    memcpy(latestFrame, frame, sizeof(frame));
+    reportDirty = true;
+}
+
+void update() {
+    // Throttle timeout checks and retries while submitting fresh reports promptly.
+    static int64_t nextCheckUs = 0;
+    const uint16_t handle = reportHandle.load();
+    const int64_t now = esp_timer_get_time();
+    const AttributeUpdate state = attributeUpdate.load();
+    const bool checkDue = now >= nextCheckUs &&
+                          (awaitingSubscription.load() || state == AttributeUpdate::Retry);
+    if (handle == 0 || state == AttributeUpdate::Pending || (!reportDirty && !checkDue)) {
+        return;
+    }
+    // Submit one attribute update at a time. Its completion event sends the
+    // committed value, so an overlapping poll cannot advance the notification.
+    reportDirty = false;
+    nextCheckUs = now + secondUs;
+    attributeUpdate = AttributeUpdate::Pending;
+    if (esp_ble_gatts_set_attr_value(handle, sizeof(latestFrame), latestFrame) != ESP_OK) {
+        attributeUpdate = AttributeUpdate::Retry;
+    }
+}
+
+void startPairing() {
+    const int64_t deadline = esp_timer_get_time() + pairingDurationUs;
+    portENTER_CRITICAL(&stateLock);
+    pairingPasskey = noPasskey;
+    pairingDeadlineUs = deadline;
+    portEXIT_CRITICAL(&stateLock);
+}
+
+void stopPairing() {
+    portENTER_CRITICAL(&stateLock);
+    pairingDeadlineUs = 0;
+    pairingPasskey = noPasskey;
+    portEXIT_CRITICAL(&stateLock);
+}
+
+uint32_t pairingSeconds() {
+    portENTER_CRITICAL(&stateLock);
+    const int64_t deadline = pairingDeadlineUs;
+    portEXIT_CRITICAL(&stateLock);
+    const int64_t remaining = deadline - esp_timer_get_time();
+    return remaining > 0 ? (remaining + secondUs - 1) / secondUs : 0;
+}
+
+const char* identifier() { return deviceName; }
+uint32_t passkey() {
+    portENTER_CRITICAL(&stateLock);
+    const uint32_t value = pairingPasskey;
+    portEXIT_CRITICAL(&stateLock);
+    return value;
+}
+
+}  // namespace battmonBle

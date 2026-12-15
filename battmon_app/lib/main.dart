@@ -1,121 +1,323 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-void main() {
-  runApp(const MyApp());
-}
+import 'battmon_report.dart';
 
+/// Starts the BattMon Flutter app.
+void main() => runApp(const MyApp());
+
+/// Hosts the monitor screen and the app's light and dark themes.
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
-      theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+      title: 'BattMon',
+      theme: ThemeData(colorSchemeSeed: const Color(0xFF21624E)),
+      darkTheme: ThemeData(
+        colorSchemeSeed: const Color(0xFF76CEAB),
+        brightness: Brightness.dark,
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      home: const MonitorScreen(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+/// Discovers a Feather, manages its connection, and displays its latest sample.
+class MonitorScreen extends StatefulWidget {
+  const MonitorScreen({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<MonitorScreen> createState() => _MonitorScreenState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+/// Bridges the Android Bluetooth channels to the monitor screen's state.
+class _MonitorScreenState extends State<MonitorScreen> {
+  /// Shared channel for Android scan, connect, and disconnect requests.
+  static const _methods = MethodChannel('battmon/bluetooth');
 
-  void _incrementCounter() {
+  /// Shared event channel for discovery, connection, report, and error events.
+  static const _events = EventChannel('battmon/bluetooth/events');
+
+  /// Time after the last valid report before connected readings are marked stale.
+  static const _staleAfter = Duration(seconds: 75);
+
+  final _devices = <String, String>{};
+  StreamSubscription<dynamic>? _subscription;
+  Timer? _expiry;
+  BattMonReport? _report;
+  String _status = 'idle';
+  String? _selectedAddress;
+  String? _error;
+  bool _stale = false;
+
+  /// Listens for Bluetooth events while the screen is mounted on Android.
+  @override
+  void initState() {
+    super.initState();
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      _subscription = _events.receiveBroadcastStream().listen(
+        _handleEvent,
+        onError: (Object error) {
+          if (mounted) setState(() => _error = 'Bluetooth is unavailable.');
+        },
+      );
+    }
+  }
+
+  /// Stops the staleness timer and releases the native event subscription.
+  @override
+  void dispose() {
+    _expiry?.cancel();
+    _subscription?.cancel();
+    super.dispose();
+  }
+
+  /// Applies a native status, device, report, or error [event] to the screen.
+  ///
+  /// Only a successfully decoded report resets the staleness timer.
+  void _handleEvent(dynamic event) {
+    if (!mounted || event is! Map) return;
+    switch (event['type']) {
+      case 'status':
+        setState(() => _status = event['value'] as String);
+      case 'device':
+        final address = event['address'] as String;
+        final name = event['name'] as String;
+        if (_devices[address] != name) {
+          setState(() => _devices[address] = name);
+        }
+      case 'report':
+        final bytes = event['value'];
+        final reading = bytes is Uint8List ? BattMonReport.decode(bytes) : null;
+        if (reading == null) {
+          setState(() => _error = 'BattMon sent an unsupported reading.');
+          return;
+        }
+        _expiry?.cancel();
+        setState(() {
+          _report = reading;
+          _stale = false;
+          _error = null;
+        });
+        _expiry = Timer(_staleAfter, () {
+          if (mounted) setState(() => _stale = true);
+        });
+      case 'error':
+        setState(() => _error = event['value'] as String);
+    }
+  }
+
+  /// Starts a native [command] with optional [parameters].
+  ///
+  /// Results such as discovered devices or connection status arrive separately
+  /// on the event channel. Channel failures are shown in the screen's error area.
+  Future<void> _invoke(
+    String command, [
+    Map<String, String>? parameters,
+  ]) async {
+    try {
+      await _methods.invokeMethod<void>(command, parameters);
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _error = error.message ?? 'Bluetooth error.');
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() => _error = 'Bluetooth is available on Android.');
+      }
+    }
+  }
+
+  /// Clears the previous discovery results and asks Android to scan again.
+  void _scan() {
     setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+      _devices.clear();
+      _error = null;
     });
+    _invoke('scan');
+  }
+
+  /// Starts connecting to a discovered Bluetooth [address].
+  ///
+  /// Clears the prior sample so it cannot be mistaken for the new device's data.
+  void _connect(String address) {
+    _expiry?.cancel();
+    setState(() {
+      _selectedAddress = address;
+      _report = null;
+      _error = null;
+    });
+    _invoke('connect', {'address': address});
+  }
+
+  /// Formats [value] with [unit] and [places] decimal places.
+  ///
+  /// With [signed] enabled, positive values receive a leading plus sign.
+  /// A null value is rendered as an em dash.
+  String _value(
+    double? value,
+    String unit, {
+    int places = 2,
+    bool signed = false,
+  }) {
+    if (value == null) return '—';
+    final sign = signed && value > 0 ? '+' : '';
+    return '$sign${value.toStringAsFixed(places)} $unit';
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
-    return Scaffold(
-      appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
+    final text = Theme.of(context).textTheme;
+    final messageStyle = text.bodyLarge?.copyWith(fontSize: 18);
+    final buttonStyle = ButtonStyle(
+      textStyle: WidgetStatePropertyAll(
+        text.titleMedium?.copyWith(fontSize: 18),
       ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+    );
+    final reading = _report;
+    final connected = _status == 'connected';
+    final linking = _status == 'connecting' || _status == 'pairing';
+    final scanning = _status == 'scanning';
+    final name = _devices[_selectedAddress];
+    final statusText = switch (_status) {
+      'connected' => 'Connected',
+      'connecting' => 'Connecting…',
+      'pairing' => 'Enter the code shown on the Feather.',
+      'scanning' => 'Scanning for BattMon…',
+      _ => 'Disconnected',
+    };
+    final direction = switch (reading?.direction) {
+      ChargeDirection.idle => 'Idle',
+      ChargeDirection.charging => 'Charging',
+      ChargeDirection.discharging => 'Discharging',
+      _ => '—',
+    };
+
+    return Scaffold(
+      appBar: AppBar(title: Text('BattMon', style: text.headlineSmall)),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(20),
           children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
-            ),
+            Text(name ?? 'Battery monitor', style: text.headlineMedium),
+            const SizedBox(height: 4),
+            Text(statusText, style: text.titleLarge),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: messageStyle?.copyWith(
+                  color: Theme.of(context).colorScheme.error,
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            if (connected || linking)
+              OutlinedButton.icon(
+                style: buttonStyle,
+                onPressed: () => _invoke('disconnect'),
+                icon: const Icon(Icons.bluetooth_disabled),
+                label: const Text('Disconnect'),
+              )
+            else ...[
+              if (reading == null)
+                Text(
+                  'For first-time pairing, hold D2 on the Feather for 3 seconds.',
+                  style: messageStyle,
+                ),
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                style: buttonStyle,
+                onPressed: scanning ? null : _scan,
+                icon: const Icon(Icons.bluetooth_searching),
+                label: const Text('Find BattMon'),
+              ),
+              for (final device in _devices.entries)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.bluetooth),
+                  title: Text(device.value, style: text.titleLarge),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _connect(device.key),
+                ),
+            ],
+            if (connected || reading != null) ...[
+              const SizedBox(height: 24),
+              if (reading != null && (!connected || _stale))
+                Text('Readings are stale.', style: messageStyle),
+              if (reading?.unmeasuredGap == true)
+                Text(
+                  'Charge estimate has an unmeasured gap.',
+                  style: messageStyle,
+                ),
+              Card(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _ReadingRow(
+                      'Battery voltage',
+                      _value(reading?.voltage, 'V'),
+                    ),
+                    _ReadingRow(
+                      'Current',
+                      _value(reading?.current, 'A', signed: true),
+                    ),
+                    _ReadingRow(
+                      'Power',
+                      _value(reading?.power, 'W', signed: true),
+                    ),
+                    _ReadingRow('Charge direction', direction),
+                    _ReadingRow(
+                      'Estimated charge',
+                      reading?.charge == null
+                          ? 'Pending'
+                          : _value(reading?.charge, '%', places: 1),
+                    ),
+                    _ReadingRow(
+                      'Estimated runtime',
+                      reading?.reserveReached == true
+                          ? 'Reserve reached'
+                          : _value(reading?.runtime, 'h'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ],
         ),
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+    );
+  }
+}
+
+/// Keeps the full value readable when larger system fonts need a second line.
+class _ReadingRow extends StatelessWidget {
+  const _ReadingRow(this.label, this.value);
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return MergeSemantics(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          children: [
+            Text(label, style: const TextStyle(fontSize: 20)),
+            Text(
+              value,
+              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
       ),
     );
   }
