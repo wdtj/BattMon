@@ -7944,9 +7944,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" ""
+		(property "Value" "Connector Pin"
 			(at 87.63 138.4299 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -8997,9 +8996,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" "Pin"
+		(property "Value" "Connector Pin"
 			(at 105.41 166.3699 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -9152,9 +9150,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" ""
+		(property "Value" "Connector Pin"
 			(at 87.63 134.6199 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -10491,9 +10488,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" ""
+		(property "Value" "Connector Pin"
 			(at 87.63 137.1599 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -10802,9 +10798,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" "Pin"
+		(property "Value" "Connector Pin"
 			(at 105.41 168.9099 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -14494,9 +14489,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" "Pin"
+		(property "Value" "Connector Pin"
 			(at 105.41 167.6399 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -14723,9 +14717,8 @@
 				(justify left)
 			)
 		)
-		(property "Value" ""
+		(property "Value" "Connector Pin"
 			(at 87.63 135.8899 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
@@ -15186,6 +15179,116 @@
 	)
 	(symbol
 		(lib_id "Mechanical:Fiducial")
+		(at 314.96 74.93 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board no)
+		(in_pos_files yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(uuid "fb59f002-eef5-4667-be5c-be4fd846a251")
+		(property "Reference" "FID10"
+			(at 317.5 73.6599 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Value" "Pins"
+			(at 317.5 76.1999 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(property "Footprint" ""
+			(at 314.96 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 314.96 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" "CONN HEADER VERT 36000POS 2.54MM"
+			(at 314.96 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "DigiKey Part Number" "609-77311-418-00LFCT-ND"
+			(at 314.96 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Manufacturer" "Amphenol ICC (FCI)"
+			(at 314.96 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Manufacturer Part Number" "77311-418-00LF"
+			(at 314.96 74.93 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(instances
+			(project "BattMon"
+				(path "/6380783a-fc2b-42cb-9cec-5be389ff2fd6"
+					(reference "FID10")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "Mechanical:Fiducial")
 		(at 314.96 71.12 0)
 		(unit 1)
 		(body_style 1)
@@ -15210,7 +15313,6 @@
 		)
 		(property "Value" "Shunt"
 			(at 317.5 72.3899 0)
-			(hide yes)
 			(show_name no)
 			(do_not_autoplace no)
 			(effects
