@@ -8,6 +8,17 @@
 #include <Preferences.h>
 #include <cstring>
 
+/// Settings characteristic v1. ESP32-S3 and the Android codec both use little endian.
+/// Profile 255 means unconfigured. A write with charge 0xffff preserves the estimate.
+struct __attribute__((packed)) BatterySettings {
+    uint8_t version;
+    uint8_t profile;
+    uint32_t capacityMah;
+    uint16_t reservePercent100;
+    uint16_t chargePercent100;
+};
+static_assert(sizeof(BatterySettings) == 10, "Battery settings wire format changed");
+
 /** @brief Tracks estimated battery charge and runtime to the configured profile reserve. */
 class BatteryEstimate {
 public:
@@ -22,9 +33,24 @@ public:
             return;
         }
         State saved{};
-        if (preferences.getBytesLength(key) == sizeof(saved) &&
-            preferences.getBytes(key, &saved, sizeof(saved)) == sizeof(saved) &&
-            saved.profile < profileCount && isfinite(saved.capacity) && saved.capacity > 0.0 &&
+        if (preferences.isKey(key)) {
+            if (preferences.getBytesLength(key) != sizeof(saved) ||
+                preferences.getBytes(key, &saved, sizeof(saved)) != sizeof(saved)) {
+                return;
+            }
+        } else {
+            // Older firmware used the selected profile's default reserve.
+            struct LegacyState { double capacity; double remaining; uint32_t profile; } legacy{};
+            const char* oldKey = "battery-est-v1";
+            if (preferences.getBytesLength(oldKey) != sizeof(legacy) ||
+                preferences.getBytes(oldKey, &legacy, sizeof(legacy)) != sizeof(legacy) ||
+                legacy.profile >= profileCount) {
+                return;
+            }
+            saved = {legacy.capacity, legacy.remaining, legacy.profile, profiles[legacy.profile].reserve};
+        }
+        if (saved.profile < profileCount && isfinite(saved.capacity) && saved.capacity > 0.0 &&
+            saved.reserve >= 0.0 && saved.reserve < 1.0 &&
             isfinite(saved.remaining) && saved.remaining >= 0.0 && saved.remaining <= saved.capacity) {
             state = saved;
             savedRemaining = saved.remaining;
@@ -47,20 +73,49 @@ public:
         }
         for (uint32_t index = 0; index < profileCount; ++index) {
             if (strcmp(name, profiles[index].name) == 0) {
-                const State replacement{capacity, capacity * (percent / 100.0), index};
-                if (!save(replacement)) {
-                    return false;
-                }
-                state = replacement;
-                savedRemaining = state.remaining;
-                uncertain = false;
-                averageDischarge = NAN;
-                initializedAt = now;
-                nextCheckpoint = now + checkpointIntervalUs;
-                return true;
+                const double reserve = available() && index == state.profile
+                                           ? state.reserve : profiles[index].reserve;
+                return commit({capacity, capacity * (percent / 100.0), index, reserve}, true, now);
             }
         }
         return false;
+    }
+
+    /// Return the live estimate. Never reset charge just because a phone opened the form.
+    BatterySettings settings() const {
+        if (!available()) {
+            return {1, UINT8_MAX, 0, 0, UINT16_MAX};
+        }
+        return {1, static_cast<uint8_t>(state.profile), capacityMah(),
+                static_cast<uint16_t>(lround(state.reserve * 10000.0)),
+                static_cast<uint16_t>(lround(percent() * 100.0))};
+    }
+
+    /// A profile or capacity change needs a new known starting charge. Reserve-only
+    /// edits keep the full precision of the live counter, its history and gap status.
+    bool applySettings(const BatterySettings& request, int64_t now) {
+        if (request.version != 1 || request.profile >= profileCount ||
+            request.capacityMah == 0 || request.reservePercent100 >= 10000) {
+            return false;
+        }
+        const double reserve = request.reservePercent100 / 10000.0;
+        if (request.chargePercent100 == UINT16_MAX) {
+            if (!available() || request.profile != state.profile || request.capacityMah != capacityMah()) {
+                return false;
+            }
+            if (reserve == state.reserve) {
+                return true;
+            }
+            State replacement = state;
+            replacement.reserve = reserve;
+            return commit(replacement, false, now);
+        }
+        if (request.chargePercent100 > 10000) {
+            return false;
+        }
+        const double capacity = request.capacityMah / 1000.0;
+        return commit({capacity, capacity * (request.chargePercent100 / 10000.0),
+                       request.profile, reserve}, true, now);
     }
 
     /**
@@ -153,10 +208,11 @@ private:
         double capacity;
         double remaining;
         uint32_t profile;
+        double reserve;
     };
 
     /** @brief NVS key with the estimate record's format version. */
-    static constexpr char key[] = "battery-est-v1";
+    static constexpr char key[] = "battery-est-v2";
 
     /** @brief Minimum time in microseconds between periodic checkpoint attempts. */
     static constexpr int64_t checkpointIntervalUs = 5 * 60LL * 1000000;
@@ -179,6 +235,27 @@ private:
     int64_t initializedAt = 0;
     bool uncertain = false;
 
+    uint32_t capacityMah() const {
+        const double mah = round(state.capacity * 1000.0);
+        return mah >= 1 && mah <= UINT32_MAX ? static_cast<uint32_t>(mah) : 0;
+    }
+
+    /// Save the complete record before changing live state or acknowledging a write.
+    bool commit(const State& replacement, bool newBaseline, int64_t now) {
+        if (!save(replacement)) {
+            return false;
+        }
+        state = replacement;
+        savedRemaining = state.remaining;
+        nextCheckpoint = now + checkpointIntervalUs;
+        if (newBaseline) {
+            uncertain = false;
+            averageDischarge = NAN;
+            initializedAt = now;
+        }
+        return true;
+    }
+
     /**
      * @brief Saves the entire estimate as one NVS record.
      * @param[in] value Estimate to commit.
@@ -190,8 +267,8 @@ private:
                preferences.putBytes(key, &value, sizeof(value)) == sizeof(value);
     }
 
-    /** @return The selected profile's reserve in amp-hours. */
-    double reserveAh() const { return state.capacity * profiles[state.profile].reserve; }
+    /** @return The configured reserve in amp-hours. */
+    double reserveAh() const { return state.capacity * state.reserve; }
 
     /**
      * @brief Adjusts signed current for charge efficiency or high-rate discharge.

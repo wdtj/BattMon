@@ -625,7 +625,8 @@ void setup() {
 /// Services BLE, serial commands, measurement scheduling, and display input.
 void loop() {
     battmonBle::update();
-    const bool settingsChanged = handleSerial();
+    const bool serialChanged = handleSerial();
+    const bool settingsChanged = battmonBle::processSettings(estimate) || serialChanged;
 
     /// Next regular poll deadline in microseconds since boot. Zero starts immediately.
     static int64_t nextSampleUs = 0;

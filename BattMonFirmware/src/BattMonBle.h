@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+class BatteryEstimate;
+
 namespace battmonBle {
 
 /**
@@ -28,7 +30,7 @@ struct Report {
 enum class Direction : uint8_t { Unavailable, Idle, Charging, Discharging };
 
 /**
- * @brief Initialize the read-only BLE service from Arduino setup.
+ * @brief Initialize the BLE service from Arduino setup.
  *
  * Call once before publishing or servicing reports. Advertising starts after
  * GATT registration and the first successful report update.
@@ -42,6 +44,10 @@ void begin();
  * Bluetooth task after the matching report is committed to the GATT database.
  */
 void update();
+
+/// Respond to a protected settings request on the measurement loop.
+/// Returns true when a saved settings change needs a fresh report.
+bool processSettings(BatteryEstimate& estimate);
 
 /**
  * @brief Queue the latest report for the read characteristic and notifications.

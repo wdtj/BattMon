@@ -3,6 +3,7 @@
  */
 
 #include "BattMonBle.h"
+#include "BatteryEstimate.h"
 
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -14,6 +15,7 @@ namespace battmonBle {
 namespace {
 constexpr char serviceId[] = "6fc1c0a0-38de-4be4-bc17-c459c77d9960";  ///< Advertised service UUID.
 constexpr char reportId[] = "6fc1c0a1-38de-4be4-bc17-c459c77d9960";  ///< Read and notify characteristic UUID.
+constexpr char settingsId[] = "6fc1c0a2-38de-4be4-bc17-c459c77d9960";
 constexpr int64_t secondUs = 1000000;  ///< Microseconds per second.
 constexpr int64_t pairingDurationUs = 120 * secondUs;  ///< Lifetime of one locally opened window.
 /// Time allowed to verify a connection by writing the protected subscription descriptor.
@@ -43,7 +45,7 @@ constexpr uint16_t noConnection = UINT16_MAX;  ///< Peer ID before connect and a
 constexpr size_t frameSize = 18;
 
 /// Indices shared by the attribute table and Bluedroid's returned handles.
-enum Attribute { Service, Declaration, ReportValue, Subscription, AttributeCount };
+enum Attribute { Service, Declaration, ReportValue, Subscription, SettingsDeclaration, SettingsValue, AttributeCount };
 /// An update is ready to submit, awaiting its completion event, or due to retry.
 enum class AttributeUpdate { Idle, Pending, Retry };
 
@@ -68,6 +70,8 @@ uint16_t subscriptionUuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;  ///< Subscription
 uint8_t reportProperties = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
 uint8_t serviceUuid[16]{};  ///< Binary service UUID in Bluetooth byte order.
 uint8_t reportUuid[16]{};   ///< Binary report UUID in Bluetooth byte order.
+uint8_t settingsUuid[16]{};
+uint8_t settingsProperties = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE;
 uint8_t initialFrame[frameSize]{1};  ///< Version 1 with every field unavailable until first publication.
 uint8_t initialSubscription[2]{};   ///< Disabled subscription at registration.
 
@@ -88,6 +92,12 @@ const esp_gatts_attr_db_t attributes[] = {
     {{ESP_GATT_RSP_BY_APP}, {2, reinterpret_cast<uint8_t*>(&subscriptionUuid),
                             ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
                             sizeof(initialSubscription), sizeof(initialSubscription), initialSubscription}},
+    // Append the settings characteristic so existing report and CCCD handles stay stable.
+    {{ESP_GATT_AUTO_RSP}, {2, reinterpret_cast<uint8_t*>(&declarationUuid), ESP_GATT_PERM_READ,
+                          1, 1, &settingsProperties}},
+    {{ESP_GATT_RSP_BY_APP}, {sizeof(settingsUuid), settingsUuid,
+                            ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
+                            sizeof(BatterySettings), 0, nullptr}},
 };
 static_assert(sizeof(attributes) / sizeof(attributes[0]) == AttributeCount, "Invalid GATT table");
 
@@ -105,6 +115,54 @@ struct Peer {
     bool subscribed = false;           ///< Latest accepted notification setting for this connection.
 };
 Peer peer;  ///< Owned by Bluedroid callbacks.
+
+// Keep Preferences I/O and all access to the estimator on the measurement loop.
+// ATT requests with responses are serialized by the single connected phone.
+struct SettingsRequest {
+    esp_gatt_if_t interface;
+    uint16_t connection;
+    uint32_t transaction;
+    uint16_t offset;
+    bool write;
+    BatterySettings value;
+};
+SettingsRequest pendingSettings{};
+bool settingsPending = false;  ///< Protected with stateLock, including on disconnect.
+
+void queueSettings(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data, bool write) {
+    if (write ? !data.write.need_rsp : !data.read.need_rsp) {
+        return;
+    }
+    const uint16_t connection = write ? data.write.conn_id : data.read.conn_id;
+    const uint32_t transaction = write ? data.write.trans_id : data.read.trans_id;
+    const uint16_t offset = write ? data.write.offset : data.read.offset;
+    esp_gatt_status_t status = ESP_GATT_OK;
+    if (connection != peer.id || !peer.subscribed || peer.enrollmentDeadlineUs != 0) {
+        status = ESP_GATT_INSUF_AUTHORIZATION;
+    } else if (write && data.write.is_prep) {
+        status = ESP_GATT_REQ_NOT_SUPPORTED;
+    } else if (offset > sizeof(BatterySettings) || (write && offset != 0)) {
+        status = ESP_GATT_INVALID_OFFSET;
+    } else if (write && data.write.len != sizeof(BatterySettings)) {
+        status = ESP_GATT_INVALID_ATTR_LEN;
+    } else {
+        SettingsRequest request{interface, connection, transaction, offset, write, {}};
+        if (write) {
+            memcpy(&request.value, data.write.value, sizeof(request.value));
+        }
+        portENTER_CRITICAL(&stateLock);
+        if (settingsPending) {
+            status = ESP_GATT_BUSY;
+        } else {
+            pendingSettings = request;
+            settingsPending = true;
+        }
+        portEXIT_CRITICAL(&stateLock);
+    }
+    if (status != ESP_GATT_OK) {
+        esp_ble_gatts_send_response(interface, connection, transaction, status, nullptr);
+    }
+}
 
 /** @brief Disable notifications and keep requesting teardown until Bluedroid reports disconnect. */
 void disconnectPeer() {
@@ -289,16 +347,25 @@ void handleGatts(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_ble_ga
                 peer = Peer{};
                 awaitingSubscription = false;
                 portENTER_CRITICAL(&stateLock);
+                settingsPending = false;
                 pairingPasskey = noPasskey;
                 portEXIT_CRITICAL(&stateLock);
                 BLEDevice::startAdvertising();
             }
             break;
         case ESP_GATTS_READ_EVT:
-            readSubscription(interface, *data);
+            if (data->read.handle == handles[SettingsValue]) {
+                queueSettings(interface, *data, false);
+            } else {
+                readSubscription(interface, *data);
+            }
             break;
         case ESP_GATTS_WRITE_EVT:
-            writeSubscription(interface, *data);
+            if (data->write.handle == handles[SettingsValue]) {
+                queueSettings(interface, *data, true);
+            } else {
+                writeSubscription(interface, *data);
+            }
             break;
         case ESP_GATTS_SET_ATTR_VAL_EVT:
             if (data->set_attr_val.attr_handle == handles[ReportValue]) {
@@ -341,8 +408,10 @@ void begin() {
 
     BLEUUID service(serviceId);
     BLEUUID report(reportId);
+    BLEUUID settings(settingsId);
     memcpy(serviceUuid, service.getNative()->uuid.uuid128, sizeof(serviceUuid));
     memcpy(reportUuid, report.getNative()->uuid.uuid128, sizeof(reportUuid));
+    memcpy(settingsUuid, settings.getNative()->uuid.uuid128, sizeof(settingsUuid));
 
     BLEAdvertisementData advertisement;
     advertisement.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
@@ -412,6 +481,37 @@ void update() {
     if (esp_ble_gatts_set_attr_value(handle, sizeof(latestFrame), latestFrame) != ESP_OK) {
         attributeUpdate = AttributeUpdate::Retry;
     }
+}
+
+bool processSettings(BatteryEstimate& estimate) {
+    SettingsRequest request;
+    portENTER_CRITICAL(&stateLock);
+    const bool pending = settingsPending;
+    if (pending) {
+        request = pendingSettings;
+        settingsPending = false;
+    }
+    portEXIT_CRITICAL(&stateLock);
+    if (!pending) {
+        return false;
+    }
+    if (request.write) {
+        const bool saved = estimate.applySettings(request.value, esp_timer_get_time());
+        esp_ble_gatts_send_response(request.interface, request.connection, request.transaction,
+                                    saved ? ESP_GATT_OK : ESP_GATT_ERR_UNLIKELY, nullptr);
+        return saved;
+    }
+
+    const BatterySettings settings = estimate.settings();
+    esp_gatt_rsp_t response{};
+    response.attr_value.handle = handles[SettingsValue];
+    response.attr_value.offset = request.offset;
+    response.attr_value.len = sizeof(settings) - request.offset;
+    memcpy(response.attr_value.value, reinterpret_cast<const uint8_t*>(&settings) + request.offset,
+           response.attr_value.len);
+    esp_ble_gatts_send_response(request.interface, request.connection, request.transaction,
+                                ESP_GATT_OK, &response);
+    return false;
 }
 
 void startPairing() {

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'battmon_report.dart';
+import 'battery_settings.dart';
 
 /// Starts the BattMon Flutter app.
 void main() => runApp(const MyApp());
@@ -37,7 +38,8 @@ class MonitorScreen extends StatefulWidget {
 }
 
 /// Bridges the Android Bluetooth channels to the monitor screen's state.
-class _MonitorScreenState extends State<MonitorScreen> {
+class _MonitorScreenState extends State<MonitorScreen>
+    with WidgetsBindingObserver {
   /// Shared channel for Android scan, connect, and disconnect requests.
   static const _methods = MethodChannel('battmon/bluetooth');
 
@@ -48,6 +50,9 @@ class _MonitorScreenState extends State<MonitorScreen> {
   static const _staleAfter = Duration(seconds: 75);
 
   final _devices = <String, String>{};
+  Map<String, String> _paired = {};
+  bool _launchPending = defaultTargetPlatform == TargetPlatform.android;
+  bool _showSettings = false;
   StreamSubscription<dynamic>? _subscription;
   Timer? _expiry;
   BattMonReport? _report;
@@ -55,12 +60,14 @@ class _MonitorScreenState extends State<MonitorScreen> {
   String? _selectedAddress;
   String? _error;
   bool _stale = false;
+  MaterialPageRoute<bool>? _settingsRoute;
 
   /// Listens for Bluetooth events while the screen is mounted on Android.
   @override
   void initState() {
     super.initState();
     if (defaultTargetPlatform == TargetPlatform.android) {
+      WidgetsBinding.instance.addObserver(this);
       _subscription = _events.receiveBroadcastStream().listen(
         _handleEvent,
         onError: (Object error) {
@@ -70,9 +77,15 @@ class _MonitorScreenState extends State<MonitorScreen> {
     }
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _invoke('refreshPaired');
+  }
+
   /// Stops the staleness timer and releases the native event subscription.
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _expiry?.cancel();
     _subscription?.cancel();
     super.dispose();
@@ -84,8 +97,36 @@ class _MonitorScreenState extends State<MonitorScreen> {
   void _handleEvent(dynamic event) {
     if (!mounted || event is! Map) return;
     switch (event['type']) {
+      case 'paired':
+        final devices = Map<String, String>.from(event['devices'] as Map);
+        final last = event['lastAddress'] as String?;
+        final launch = _launchPending;
+        _launchPending = false;
+        setState(() {
+          _paired = devices;
+          if (launch && last != null && devices.containsKey(last)) {
+            _selectedAddress = last;
+          }
+        });
+        // Resuming, refreshing bonds or deliberately disconnecting must not
+        // start another connection. Only the initial bond snapshot can do so.
+        if (launch &&
+            _status == 'idle' &&
+            event['bluetoothOn'] == true &&
+            last != null &&
+            devices.containsKey(last)) {
+          _connect(last);
+        }
       case 'status':
-        setState(() => _status = event['value'] as String);
+        setState(() {
+          _status = event['value'] as String;
+          if (_status == 'connected') _showSettings = false;
+        });
+        final route = _settingsRoute;
+        if (_status != 'connected' && route != null && route.isActive) {
+          // A settings form belongs only to the connection it was opened on.
+          Navigator.of(context).removeRoute(route);
+        }
       case 'device':
         final address = event['address'] as String;
         final name = event['name'] as String;
@@ -134,6 +175,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
 
   /// Clears the previous discovery results and asks Android to scan again.
   void _scan() {
+    _launchPending = false;
     setState(() {
       _devices.clear();
       _error = null;
@@ -145,6 +187,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
   ///
   /// Clears the prior sample so it cannot be mistaken for the new device's data.
   void _connect(String address) {
+    _launchPending = false;
     _expiry?.cancel();
     setState(() {
       _selectedAddress = address;
@@ -152,6 +195,21 @@ class _MonitorScreenState extends State<MonitorScreen> {
       _error = null;
     });
     _invoke('connect', {'address': address});
+  }
+
+  Future<void> _openBatterySettings() async {
+    if (_settingsRoute != null || _status != 'connected') return;
+    final route = MaterialPageRoute<bool>(
+      builder: (_) => const BatterySettingsScreen(),
+    );
+    _settingsRoute = route;
+    final saved = await Navigator.of(context).push(route);
+    _settingsRoute = null;
+    if (mounted && saved == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Battery settings saved on BattMon.')),
+      );
+    }
   }
 
   /// Formats [value] with [unit] and [places] decimal places.
@@ -169,8 +227,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
     return '$sign${value.toStringAsFixed(places)} $unit';
   }
 
-  @override
-  Widget build(BuildContext context) {
+  /// Used on first launch and in Settings once Android has a saved bond.
+  List<Widget> _connectionControls(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final messageStyle = text.bodyLarge?.copyWith(fontSize: 18);
     final buttonStyle = ButtonStyle(
@@ -178,11 +236,13 @@ class _MonitorScreenState extends State<MonitorScreen> {
         text.titleMedium?.copyWith(fontSize: 18),
       ),
     );
-    final reading = _report;
     final connected = _status == 'connected';
     final linking = _status == 'connecting' || _status == 'pairing';
     final scanning = _status == 'scanning';
-    final name = _devices[_selectedAddress];
+    final name =
+        _paired[_selectedAddress] ??
+        _devices[_selectedAddress] ??
+        (_paired.length == 1 ? _paired.values.single : null);
     final statusText = switch (_status) {
       'connected' => 'Connected',
       'connecting' => 'Connecting…',
@@ -190,6 +250,117 @@ class _MonitorScreenState extends State<MonitorScreen> {
       'scanning' => 'Scanning for BattMon…',
       _ => 'Disconnected',
     };
+    return [
+      Text(name ?? 'Battery monitor', style: text.headlineMedium),
+      const SizedBox(height: 4),
+      Text(statusText, style: text.titleLarge),
+      if (_error != null) ...[
+        const SizedBox(height: 8),
+        Text(
+          _error!,
+          style: messageStyle?.copyWith(
+            color: Theme.of(context).colorScheme.error,
+          ),
+        ),
+      ],
+      const SizedBox(height: 16),
+      if (connected || linking)
+        OutlinedButton.icon(
+          style: buttonStyle,
+          onPressed: () => _invoke('disconnect'),
+          icon: const Icon(Icons.bluetooth_disabled),
+          label: Text(connected ? 'Disconnect' : 'Cancel'),
+        )
+      else ...[
+        for (final device in _paired.entries)
+          FilledButton.icon(
+            style: buttonStyle,
+            onPressed: () => _connect(device.key),
+            icon: const Icon(Icons.bluetooth_connected),
+            label: Text(
+              _paired.length == 1 ? 'Connect' : 'Connect to ${device.value}',
+            ),
+          ),
+        if (_paired.isNotEmpty) ...[
+          const SizedBox(height: 24),
+          Text('Pair another monitor', style: text.titleLarge),
+          const SizedBox(height: 8),
+        ],
+        Text(
+          'For first-time pairing, hold D2 on the Feather for 3 seconds.',
+          style: messageStyle,
+        ),
+        const SizedBox(height: 8),
+        FilledButton.tonalIcon(
+          style: buttonStyle,
+          onPressed: scanning ? null : _scan,
+          icon: const Icon(Icons.bluetooth_searching),
+          label: const Text('Find BattMon'),
+        ),
+        for (final device in _devices.entries)
+          if (!_paired.containsKey(device.key))
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.bluetooth),
+              title: Text(device.value, style: text.titleLarge),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _connect(device.key),
+            ),
+      ],
+    ];
+  }
+
+  void _closeSettings() => setState(() => _showSettings = false);
+
+  Widget _settingsMenu(BuildContext context) {
+    final connected = _status == 'connected';
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _closeSettings();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: BackButton(onPressed: _closeSettings),
+          title: const Text('Settings'),
+        ),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                enabled: connected,
+                leading: const Icon(Icons.battery_full),
+                title: const Text(
+                  'Battery settings',
+                  style: TextStyle(fontSize: 20),
+                ),
+                subtitle: Text(
+                  connected
+                      ? 'Profile, capacity, starting charge and reserve'
+                      : 'Connect to edit battery settings.',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: connected ? _openBatterySettings : null,
+              ),
+              const Divider(height: 40),
+              ..._connectionControls(context),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_showSettings) return _settingsMenu(context);
+    final text = Theme.of(context).textTheme;
+    final messageStyle = text.bodyLarge?.copyWith(fontSize: 18);
+    final reading = _report;
+    final connected = _status == 'connected';
+    final paired = connected || _paired.isNotEmpty;
     final direction = switch (reading?.direction) {
       ChargeDirection.idle => 'Idle',
       ChargeDirection.charging => 'Charging',
@@ -198,55 +369,41 @@ class _MonitorScreenState extends State<MonitorScreen> {
     };
 
     return Scaffold(
-      appBar: AppBar(title: Text('BattMon', style: text.headlineSmall)),
+      appBar: AppBar(
+        title: Text('BattMon', style: text.headlineSmall),
+        actions: [
+          if (paired)
+            IconButton(
+              tooltip: 'Settings',
+              onPressed: () => setState(() => _showSettings = true),
+              icon: const Icon(Icons.settings_outlined),
+            ),
+        ],
+      ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            Text(name ?? 'Battery monitor', style: text.headlineMedium),
-            const SizedBox(height: 4),
-            Text(statusText, style: text.titleLarge),
-            if (_error != null) ...[
-              const SizedBox(height: 8),
+            if (_launchPending && _status == 'idle' && _error == null)
+              const Center(child: CircularProgressIndicator())
+            else if (!paired)
+              ..._connectionControls(context)
+            else if (!connected)
+              Text(
+                _status == 'connecting' || _status == 'pairing'
+                    ? 'Connecting…'
+                    : 'Disconnected. Open Settings to connect.',
+                style: messageStyle,
+              )
+            else if (_error != null)
               Text(
                 _error!,
                 style: messageStyle?.copyWith(
                   color: Theme.of(context).colorScheme.error,
                 ),
               ),
-            ],
-            const SizedBox(height: 16),
-            if (connected || linking)
-              OutlinedButton.icon(
-                style: buttonStyle,
-                onPressed: () => _invoke('disconnect'),
-                icon: const Icon(Icons.bluetooth_disabled),
-                label: const Text('Disconnect'),
-              )
-            else ...[
-              if (reading == null)
-                Text(
-                  'For first-time pairing, hold D2 on the Feather for 3 seconds.',
-                  style: messageStyle,
-                ),
-              const SizedBox(height: 8),
-              FilledButton.icon(
-                style: buttonStyle,
-                onPressed: scanning ? null : _scan,
-                icon: const Icon(Icons.bluetooth_searching),
-                label: const Text('Find BattMon'),
-              ),
-              for (final device in _devices.entries)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.bluetooth),
-                  title: Text(device.value, style: text.titleLarge),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _connect(device.key),
-                ),
-            ],
             if (connected || reading != null) ...[
-              const SizedBox(height: 24),
+              if (!connected) const SizedBox(height: 16),
               if (reading != null && (!connected || _stale))
                 Text('Readings are stale.', style: messageStyle),
               if (reading?.unmeasuredGap == true)

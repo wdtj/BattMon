@@ -3,6 +3,7 @@ package com.example.battmon_app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -35,11 +36,15 @@ import java.util.UUID
 /**
  * Bridges Flutter to one BattMon Bluetooth LE connection.
  *
- * The `battmon/bluetooth` method channel accepts `scan`, `connect` with a
- * discovered device's `address`, and `disconnect`. The method return acknowledges the
+ * The `battmon/bluetooth` method channel accepts `refreshPaired`, `scan`, `connect` with a
+ * paired or discovered device's `address`, and `disconnect`. The method return acknowledges the
  * command. Scan and connection results arrive asynchronously on `battmon/bluetooth/events`.
+ * `readSettings` and `writeSettings` return the settings bytes read from the Feather.
+ * A write takes a Uint8List and waits for a successful write response before reading back.
  *
- * Each event is a map with a `type` field. A `device` event supplies `address` and
+ * Each event is a map with a `type` field. A `paired` event supplies the `devices`
+ * address-to-name map, nullable `lastAddress` and `bluetoothOn` availability.
+ * A `device` event supplies a nearby device's `address` and
  * `name`. A `status` event carries `idle`, `scanning`, `connecting`, `pairing`,
  * or `connected` in `value`. A `report` event carries the raw GATT report bytes in
  * `value`, and an `error` event carries a user-facing message in `value`.
@@ -60,6 +65,12 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         /** UUID of the read-and-notify characteristic that carries a BattMon report. */
         val REPORT = UUID.fromString("6fc1c0a1-38de-4be4-bc17-c459c77d9960")
 
+        val SETTINGS = UUID.fromString("6fc1c0a2-38de-4be4-bc17-c459c77d9960")
+        const val SETTINGS_SIZE = 10
+
+        val MONITOR_NAME = Regex("BattMon-[0-9A-Fa-f]{4}")
+        const val GATT_ERROR = 133
+
         /** Standard Client Characteristic Configuration Descriptor UUID for report subscriptions. */
         val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
@@ -74,15 +85,30 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     private val events = EventChannel(messenger, "battmon/bluetooth/events")
     private val handler = Handler(Looper.getMainLooper())
     private val manager = activity.getSystemService(BluetoothManager::class.java)
+    private val monitors = activity.getSharedPreferences("battmon_monitors", Context.MODE_PRIVATE)
     private val discovered = mutableMapOf<String, BluetoothDevice>()
     private var sink: EventChannel.EventSink? = null
     private var scanner: BluetoothLeScanner? = null
     private var activeScan: ScanCallback? = null
     private var connection: BluetoothGatt? = null
+    private var mayRetryConnection = false
+    private var pendingRetry: Runnable? = null
     private var report: BluetoothGattCharacteristic? = null
     private var waitingForBond = false
     private var permissionPending = false
+    private var pendingAddress: String? = null
     private var closed = false
+
+    /** Only the initial report read makes the GATT client available for settings. */
+    private enum class SettingsState { NOT_READY, READY, READING, WRITING, VERIFYING, TIMED_OUT }
+    private var settingsState = SettingsState.NOT_READY
+    private var settingsReply: MethodChannel.Result? = null
+    private val settingsTimeout = Runnable {
+        // Android does not identify individual requests in callbacks. A late response must
+        // never complete a newer request. Keep receiving reports until the user reconnects.
+        val reply = finishSettings(SettingsState.TIMED_OUT)
+        reply?.error("settings_timeout", "Settings timed out. Reconnect and check the saved values.", null)
+    }
 
     /** Stable callback instance so [stopScan] can remove a pending scan timeout. */
     private val scanTimeout = Runnable {
@@ -94,10 +120,21 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         fail("Connection timed out. Hold D2 on the Feather for three seconds to open pairing, then try again.")
     }
 
-    /** Continues the pending GATT subscription once Android reports the matching device's bond. */
+    /** Updates saved monitors independently of any active GATT session or scan. */
     private val bondReceiver = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         override fun onReceive(context: Context, intent: Intent) {
+            if (closed) return
+            refreshPaired()
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                    BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                        discovered.clear()
+                        if (activeScan != null || connection != null || pendingRetry != null) fail(BLUETOOTH_OFF)
+                    }
+                }
+                return
+            }
             val gatt = connection ?: return
             if (!waitingForBond || intent.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
             val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
@@ -110,7 +147,9 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     }
 
     init {
-        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED).apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             activity.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
@@ -119,8 +158,19 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         events.setStreamHandler(this)
         methods.setMethodCallHandler { call, result ->
             when (call.method) {
+                "refreshPaired" -> refreshPaired()
                 "scan" -> scan()
                 "connect" -> connect(call.argument<String>("address"))
+                "readSettings" -> return@setMethodCallHandler requestSettings(result, null)
+                "writeSettings" -> {
+                    val bytes = call.arguments as? ByteArray
+                    if (bytes == null || bytes.size != SETTINGS_SIZE) {
+                        result.error("invalid_settings", "Expected a $SETTINGS_SIZE-byte settings packet.", null)
+                    } else {
+                        requestSettings(result, bytes)
+                    }
+                    return@setMethodCallHandler
+                }
                 "disconnect" -> {
                     stopScan()
                     closeConnection()
@@ -143,6 +193,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
      */
     override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) {
         sink = eventSink
+        refreshPaired()
     }
 
     /**
@@ -173,19 +224,79 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     }
 
     /**
-     * Rechecks the active permission request and starts discovery when all grants are present.
+     * Resumes only the action that requested permission. Reconnecting needs no scan grant.
      *
      * @param requestCode code supplied by the activity's Android permission callback
      */
     fun permissionResult(requestCode: Int) {
         if (closed || requestCode != PERMISSION_REQUEST || !permissionPending) return
         permissionPending = false
-        if (requiredPermissions().all(::granted)) scan()
-        else fail("Bluetooth permission is required to find BattMon.")
+        val address = pendingAddress
+        pendingAddress = null
+        refreshPaired()
+        if (address != null) {
+            if (canConnect()) connect(address) else fail("Bluetooth permission is required to connect.")
+        } else if (requiredPermissions().all(::granted)) {
+            scan()
+        } else {
+            fail("Bluetooth permission is required to find BattMon.")
+        }
     }
 
     private fun granted(permission: String) =
         activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun canConnect() = Build.VERSION.SDK_INT < 31 || granted(Manifest.permission.BLUETOOTH_CONNECT)
+
+    private fun monitorName(address: String) = "BattMon-${address.takeLast(5).replace(":", "")}"
+
+    /**
+     * Trust Android's bond list when it is available. With Bluetooth disabled or permission
+     * revoked Android can return an empty list, so retain the last snapshot for display only.
+     * Only a successful authenticated report read identifies a monitor independently of its name.
+     */
+    private fun refreshPaired(authenticated: BluetoothDevice? = null): Map<String, BluetoothDevice> {
+        val verified = monitors.getStringSet("verified", null).orEmpty().toMutableSet()
+        authenticated?.let { verified.add(it.address) }
+        val names = mutableMapOf<String, String>()
+        val devices = try {
+            val adapter = manager?.adapter
+            if (canConnect() && adapter != null && adapter.isEnabled) {
+                adapter.bondedDevices?.filter { device ->
+                    val name = device.name?.takeIf(MONITOR_NAME::matches)
+                    if (name != null || device.address in verified) {
+                        names[device.address] = name ?: monitorName(device.address)
+                        true
+                    } else false
+                }?.associateBy { it.address }?.takeIf { adapter.isEnabled }
+            } else null
+        } catch (_: SecurityException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        }
+        if (devices == null) {
+            names.clear()
+            for (address in monitors.getStringSet("paired", null).orEmpty()) {
+                names[address] = monitorName(address)
+            }
+            authenticated?.let { names[it.address] = monitorName(it.address) }
+        }
+        val last = authenticated?.address ?: monitors.getString("lastAddress", null)
+        val remembered = last?.takeIf { it in names }
+        if (devices != null || authenticated != null) {
+            monitors.edit()
+                .putStringSet("paired", names.keys.toSet())
+                .putStringSet("verified", verified.intersect(names.keys))
+                .putString("lastAddress", remembered)
+                .apply()
+        }
+        emit(
+            "paired", "devices" to names, "lastAddress" to (remembered ?: names.keys.singleOrNull()),
+            "bluetoothOn" to (devices != null)
+        )
+        return devices.orEmpty()
+    }
 
     /** Reports whether system Location allows BLE scan results on Android 11 and earlier. */
     @Suppress("DEPRECATION")
@@ -204,7 +315,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
      * A runtime permission prompt can defer the scan until [permissionResult].
      */
     private fun scan() {
-        if (closed || connection != null || activeScan != null || permissionPending) return
+        if (closed || connection != null || pendingRetry != null || activeScan != null || permissionPending) return
         val missing = requiredPermissions().filterNot(::granted)
         if (missing.isNotEmpty()) {
             permissionPending = true
@@ -226,8 +337,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
                 handler.post {
                     if (activeScan !== this) return@post
                     val device = result.device
-                    val suffix = device.address.takeLast(5).replace(":", "")
-                    val name = result.scanRecord?.deviceName ?: "BattMon-$suffix"
+                    val name = result.scanRecord?.deviceName ?: monitorName(device.address)
                     discovered[device.address] = device
                     emit("device", "address" to device.address, "name" to name)
                 }
@@ -273,31 +383,71 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     }
 
     /**
-     * Stops discovery and opens one direct GATT connection to a discovered monitor.
+     * Stops discovery and opens one direct GATT connection to a paired or discovered monitor.
      *
-     * @param address address received in a `device` event
+     * @param address address received in a `paired` or `device` event
      */
     private fun connect(address: String?) {
-        if (closed || connection != null) return
-        val device = address?.let(discovered::get) ?: return fail("Scan for BattMon first.")
+        if (closed || connection != null || pendingRetry != null || permissionPending) return
+        if (address == null) return fail("Select a BattMon first.")
         stopScan()
+        if (Build.VERSION.SDK_INT >= 31 && !canConnect()) {
+            permissionPending = true
+            pendingAddress = address
+            activity.requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), PERMISSION_REQUEST)
+            return
+        }
+        val paired = refreshPaired()
+        if (manager?.adapter?.isEnabled != true) return fail(BLUETOOTH_OFF)
+        val device = paired[address] ?: discovered[address] ?: return fail("Scan for BattMon first.")
+        openConnection(device, retry = false)
+    }
+
+    private fun openConnection(device: BluetoothDevice, retry: Boolean) {
         try {
+            val bonded = device.bondState == BluetoothDevice.BOND_BONDED
+            if (retry && !bonded) return fail("BattMon is no longer paired. Scan to pair again.")
+            mayRetryConnection = bonded && !retry
             status("connecting")
             connection = device.connectGatt(activity, false, gattCallbacks, BluetoothDevice.TRANSPORT_LE)
             if (connection == null) return fail("Could not start the Bluetooth connection.")
             handler.postDelayed(connectionTimeout, 60000)
         } catch (_: SecurityException) {
             fail("Bluetooth permission is required to connect.")
+        } catch (_: IllegalStateException) {
+            fail(BLUETOOTH_OFF)
         }
+    }
+
+    /** Retry one transient Android GATT 133 while establishing an existing bond's connection. */
+    private fun retryInitialConnection(gatt: BluetoothGatt, result: Int): Boolean {
+        if (!mayRetryConnection || result != GATT_ERROR) return false
+        val device = gatt.device
+        closeConnection()
+        val retry = Runnable {
+            pendingRetry = null
+            if (!closed && connection == null) openConnection(device, retry = true)
+        }
+        pendingRetry = retry
+        handler.postDelayed(retry, 1000)
+        return true
     }
 
     /** Cancels the timeout and clears local state before releasing the GATT client. */
     private fun closeConnection() {
         handler.removeCallbacks(connectionTimeout)
+        pendingRetry?.let { handler.removeCallbacks(it) }
+        pendingRetry = null
+        mayRetryConnection = false
+        permissionPending = false
+        pendingAddress = null
         waitingForBond = false
         report = null
         val gatt = connection
         connection = null
+        finishSettings(SettingsState.NOT_READY)?.error(
+            "disconnected", "BattMon disconnected. Reconnect and check the saved settings.", null
+        )
         try {
             gatt?.close()
         } catch (_: SecurityException) {
@@ -312,6 +462,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     private val gattCallbacks = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, result: Int, state: Int) {
             withConnection(gatt) {
+                if (retryInitialConnection(gatt, result)) return@withConnection
                 when {
                     result != BluetoothGatt.GATT_SUCCESS -> fail("Bluetooth connection ended (code $result).")
                     state == BluetoothProfile.STATE_DISCONNECTED -> {
@@ -327,6 +478,8 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, result: Int) {
             withConnection(gatt) {
+                if (retryInitialConnection(gatt, result)) return@withConnection
+                mayRetryConnection = false
                 report = gatt.getService(SERVICE)?.getCharacteristic(REPORT)
                 if (result != BluetoothGatt.GATT_SUCCESS || report == null) {
                     fail("BattMon’s readings service was not found.")
@@ -361,6 +514,22 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, result: Int
         ) = receiveRead(gatt, characteristic, characteristic.value, result)
 
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, result: Int
+        ) {
+            withConnection(gatt) {
+                if (characteristic.uuid != SETTINGS || settingsState != SettingsState.WRITING) {
+                    return@withConnection
+                }
+                if (result != BluetoothGatt.GATT_SUCCESS) {
+                    finishSettings()?.error("settings_write", "Settings write failed (code $result).", null)
+                } else {
+                    settingsState = SettingsState.VERIFYING
+                    startSettingsOperation(gatt, characteristic, null)
+                }
+            }
+        }
+
         override fun onCharacteristicChanged(
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray
         ) = receiveUpdate(gatt, characteristic, value)
@@ -387,8 +556,76 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         }
     }
 
+    /** Serializes settings with connection setup and any pending write or readback. */
+    private fun requestSettings(reply: MethodChannel.Result, bytes: ByteArray?) {
+        val gatt = connection
+        if (gatt == null || settingsState == SettingsState.NOT_READY) {
+            return reply.error("disconnected", "Connect to BattMon before opening settings.", null)
+        }
+        if (settingsState == SettingsState.TIMED_OUT) {
+            return reply.error("settings_timeout", "Reconnect to BattMon before trying settings again.", null)
+        }
+        if (settingsState != SettingsState.READY) {
+            return reply.error("settings_busy", "Another settings request is in progress.", null)
+        }
+        val characteristic = gatt.getService(SERVICE)?.getCharacteristic(SETTINGS)
+            ?: return reply.error(
+                "settings_unsupported",
+                "Battery settings are unavailable. Check that the Feather firmware supports settings. " +
+                    "If you just updated it, forget this monitor in Bluetooth settings and pair it again.", null
+            )
+        settingsReply = reply
+        settingsState = if (bytes == null) SettingsState.READING else SettingsState.WRITING
+        handler.postDelayed(settingsTimeout, 15000)
+        startSettingsOperation(gatt, characteristic, bytes)
+    }
+
+    /** Sends a write with response, or starts a read for either settings command. */
+    @Suppress("DEPRECATION")
+    private fun startSettingsOperation(
+        gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, bytes: ByteArray?
+    ) {
+        val started = try {
+            if (bytes == null) {
+                gatt.readCharacteristic(characteristic)
+            } else if (Build.VERSION.SDK_INT >= 33) {
+                gatt.writeCharacteristic(
+                    characteristic, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                ) == BluetoothStatusCodes.SUCCESS
+            } else {
+                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                characteristic.value = bytes
+                gatt.writeCharacteristic(characteristic)
+            }
+        } catch (_: SecurityException) {
+            finishSettings()?.error("permission", "Bluetooth permission is required for settings.", null)
+            return
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+        if (!started) {
+            val message = when (settingsState) {
+                SettingsState.VERIFYING -> "Could not confirm the saved settings. Read them again."
+                SettingsState.WRITING -> "Could not start the settings write."
+                else -> "Could not start the settings read."
+            }
+            finishSettings()?.error("settings_io", message, null)
+        }
+    }
+
+    /** Removes the reply before delivering it so each method call completes at most once. */
+    private fun finishSettings(next: SettingsState = SettingsState.READY): MethodChannel.Result? {
+        handler.removeCallbacks(settingsTimeout)
+        settingsState = next
+        val reply = settingsReply
+        settingsReply = null
+        return reply
+    }
+
     /**
-     * Delivers the initial report and marks the connection ready after a successful read.
+     * Routes settings responses to their method call and initial reports to the event stream.
      *
      * @param gatt client that completed the read
      * @param characteristic GATT characteristic that was read
@@ -400,13 +637,27 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     ) {
         val reading = value?.copyOf()
         withConnection(gatt) {
+            if (characteristic.uuid == SETTINGS) {
+                val verifying = settingsState == SettingsState.VERIFYING
+                if (!verifying && settingsState != SettingsState.READING) return@withConnection
+                val reply = finishSettings() ?: return@withConnection
+                if (result == BluetoothGatt.GATT_SUCCESS && reading != null) {
+                    reply.success(reading)
+                } else {
+                    val action = if (verifying) "confirm saved settings" else "read settings"
+                    reply.error("settings_read", "Could not $action (code $result).", null)
+                }
+                return@withConnection
+            }
             if (characteristic.uuid != REPORT) return@withConnection
             if (result != BluetoothGatt.GATT_SUCCESS || reading == null) {
                 fail("Could not read BattMon (code $result).")
             } else {
                 handler.removeCallbacks(connectionTimeout)
+                if (settingsState == SettingsState.NOT_READY) settingsState = SettingsState.READY
                 status("connected")
                 emit("report", "value" to reading)
+                refreshPaired(gatt.device)
             }
         }
     }
@@ -460,7 +711,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         emit("error", "value" to message)
     }
 
-    private fun emit(type: String, vararg fields: Pair<String, Any>) {
+    private fun emit(type: String, vararg fields: Pair<String, Any?>) {
         sink?.success(mapOf("type" to type, *fields))
     }
 }
