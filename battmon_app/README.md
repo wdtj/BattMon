@@ -23,6 +23,11 @@ The monitor displays battery voltage, signed current and power, charge
 direction, estimated charge, and estimated hours to reserve. Readings are
 marked stale on disconnect or after 75 seconds without an update.
 
+Currents between −0.20 A and +0.20 A show **Idle**. For example, a −0.19 A
+load still appears in current and power and counts toward battery use. At
+−0.20 A the display shows **Discharging**, and at +0.20 A it shows **Charging**.
+Runtime needs two consecutive discharge readings and a valid voltage.
+
 ## Battery settings
 
 Connect to the Feather and open **Settings → Battery settings**. The form reads the
@@ -38,16 +43,41 @@ Bluetooth settings and follow the pairing steps above.
   50% for Flooded and AGM or 20% for LiFePO4. You can edit it before saving.
 - Enter the battery bank's rated capacity. For a new profile or capacity,
   enter a known starting charge from 0 to 100%.
-- Leave **Starting charge** blank to change only the reserve and keep the
-  running estimate. Entering a percentage resets that estimate.
+- Leave **Starting charge** blank when editing the reserve or full-charge
+  settings to keep the running estimate. Entering a percentage resets it.
 - Tap **Save to BattMon**. The app reads the settings back from the Feather
   before confirming the save. If confirmation fails, reload the settings
   before trying again.
 
+### Automatic full charge
+
+This option sets the charge estimate to 100% when BattMon detects a full
+battery. It does not control the charger. It starts off after a firmware
+upgrade and resets when you change the battery profile or capacity.
+
+Turn on **Automatic full charge**, enter the **Charged voltage** for your
+battery and charger, review **Tail current** and **Duration**, and save.
+The initial test values are 4 A per 100 Ah (0.40 A for 10 Ah) and 180 seconds.
+There is no default voltage.
+
+The Feather checks readings every 30 seconds. At least two consecutive readings
+must span the duration. Voltage must stay at or above the threshold, and
+measured current must stay positive and below the tail current, even if the
+display says Idle. A missing or nonqualifying reading restarts the timer.
+When the Feather saves the full estimate, it clears the estimate gap warning.
+
+### Bluetooth settings format
+
 The settings characteristic `6fc1c0a2-38de-4be4-bc17-c459c77d9960`
-requires an authenticated connection. The 10-byte
-little-endian value contains version 1, profile index (one byte each), capacity
+requires an authenticated connection. The first 10 bytes contain the
+version and profile index (one byte each), capacity
 in mAh (four bytes), reserve and charge in hundredths of a percent (two bytes
-each). Profile indices 0, 1 and 2 follow the order above. A read with profile
+each). All multibyte values are little endian. Profile indices 0, 1 and 2
+follow the order above. A read with profile
 255 indicates an unconfigured monitor. On writes, charge 65535 preserves the
 estimate when the profile and capacity match.
+
+Version 2 adds charged voltage in mV (two bytes), tail current in mA (four
+bytes), and duration in seconds (two bytes), for 18 bytes total. Three zeros
+disable detection. The app still reads and writes 10-byte version 1 settings
+on older firmware and hides the detection controls there.

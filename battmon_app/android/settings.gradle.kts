@@ -1,8 +1,11 @@
 pluginManagement {
+    // Validated Flutter SDK root used to locate the Gradle plugins.
     val flutterSdkPath =
         run {
+            // Machine-specific settings read from the local.properties stream (`it`).
             val properties = java.util.Properties()
             file("local.properties").inputStream().use { properties.load(it) }
+            // Raw SDK path, null when the local Flutter installation is unspecified.
             val flutterSdkPath = properties.getProperty("flutter.sdk")
             require(flutterSdkPath != null) { "flutter.sdk not set in local.properties" }
             flutterSdkPath

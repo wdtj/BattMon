@@ -61,6 +61,7 @@ inline bool readRegister(uint8_t reg, uint16_t& value) {
  * @details Polls the conversion-ready bit within a 25 ms polling window.
  */
 inline bool readChannel(uint8_t channel, int16_t& code) {
+    // Single-shot request with the chosen ADC input in the multiplexer bits.
     const uint16_t config = startOrReady | baseConfig | (uint16_t{channel} << 12);
     Wire.beginTransmission(adcAddress);
     Wire.write(configRegister);
@@ -70,15 +71,15 @@ inline bool readChannel(uint8_t channel, int16_t& code) {
         return false;
     }
 
-    const uint32_t startedAt = millis();
+    const uint32_t startedAt = millis();  // Start of the conversion timeout in ms.
     while (millis() - startedAt < 25) {
         delay(1);
-        uint16_t status;
+        uint16_t status;  // Configuration readback with the current conversion-ready bit.
         if (!readRegister(configRegister, status) || (status & 0x7fff) != (config & 0x7fff)) {
             return false;
         }
         if (status & startOrReady) {
-            uint16_t raw;
+            uint16_t raw;  // Conversion register bits before signed interpretation.
             if (!readRegister(conversionRegister, raw)) {
                 return false;
             }

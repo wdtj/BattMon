@@ -1,11 +1,17 @@
 import 'dart:typed_data';
 
 /// Charge direction reported by the Feather using its idle-current threshold.
+/// In wire order, unavailable marks invalid current, idle covers the deadband,
+/// and charging and discharging indicate current into and out of the battery.
 enum ChargeDirection { unavailable, idle, charging, discharging }
 
 /// One BLE telemetry sample decoded into engineering units.
 class BattMonReport {
   /// Creates a sample. A null measurement means the firmware marked it unavailable.
+  ///
+  /// [voltage], [current], and [power] use volts, amperes, and watts. [charge]
+  /// is a percentage and [runtime] is hours to reserve. The Feather supplies
+  /// [direction], [unmeasuredGap], and [reserveReached] alongside those values.
   const BattMonReport({
     required this.voltage,
     required this.current,
@@ -48,9 +54,13 @@ class BattMonReport {
   static BattMonReport? decode(Uint8List bytes) {
     if (bytes.length != 18 || bytes[0] != 1) return null;
 
+    // View multi-byte fields without copying the notification payload.
     final data = ByteData.sublistView(bytes);
+    // Bit mask for valid measurements, unmeasured gaps, and reserve status.
     final flags = bytes[1];
+    // Wire index into ChargeDirection, checked before looking up the label.
     final direction = bytes[2];
+    // Test the zero-based bit position in the report flags.
     bool has(int bit) => (flags & (1 << bit)) != 0;
 
     return BattMonReport(

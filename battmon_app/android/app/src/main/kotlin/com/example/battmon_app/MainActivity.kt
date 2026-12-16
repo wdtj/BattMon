@@ -5,6 +5,7 @@ import io.flutter.embedding.engine.FlutterEngine
 
 /** Hosts the Flutter UI and owns the native BattMon Bluetooth bridge for its engine. */
 class MainActivity : FlutterActivity() {
+    /** Bluetooth bridge for the attached engine, null before setup and after cleanup. */
     private var bluetooth: BattMonBluetooth? = null
 
     /**

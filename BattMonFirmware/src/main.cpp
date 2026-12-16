@@ -14,9 +14,9 @@
 #include "BatteryEstimate.h"
 #include "BattMonBle.h"
 
-// C++11 storage definitions for the NVS key and profile table declared in BatteryEstimate.h.
-constexpr char BatteryEstimate::key[];
-constexpr BatteryEstimate::Profile BatteryEstimate::profiles[];
+// C++11 requires storage for these constants declared in BatteryEstimate.h.
+constexpr char BatteryEstimate::key[];                          // Versioned NVS key.
+constexpr BatteryEstimate::Profile BatteryEstimate::profiles[];  // Battery profile table.
 
 namespace {
 /// Interval between scheduled battery samples in microseconds.
@@ -29,8 +29,6 @@ constexpr double microsecondsPerHour = 3600.0 * 1000000.0;
 constexpr uint32_t displayTimeoutMs = 60000;
 /// Milliseconds the debounced Pair button must stay pressed to open pairing.
 constexpr uint32_t pairHoldMs = 3000;
-/// Maximum absolute current in amperes classified as idle.
-constexpr float idleThresholdAmps = 0.05f;
 /// ADS1115 input connected to the Hall current sensor output.
 constexpr uint8_t hallChannel = 0;
 /// ADS1115 input connected to the battery voltage divider.
@@ -63,17 +61,17 @@ struct Button {
     /// @param activeLevel Digital input level that represents a held button.
     Button(uint8_t buttonPin, uint8_t activeLevel) : pin(buttonPin), pressedLevel(activeLevel) {}
 
-    uint8_t pin;
-    uint8_t pressedLevel;
-    bool rawPressed = false;
-    bool pressed = false;
-    uint32_t lastChangeMs = 0;
+    uint8_t pin;                ///< GPIO connected to the button.
+    uint8_t pressedLevel;       ///< Logic level when the button is held.
+    bool rawPressed = false;    ///< Last pin reading before debouncing.
+    bool pressed = false;       ///< Stable state used for button actions.
+    uint32_t lastChangeMs = 0;  ///< Uptime in ms at the last raw transition.
 
     /// Updates the debounced button state.
     /// @param now Monotonic milliseconds from millis(), which may wrap.
     /// @return True once when the input settles into the pressed state.
     bool pressedNow(uint32_t now) {
-        const bool raw = digitalRead(pin) == pressedLevel;
+        const bool raw = digitalRead(pin) == pressedLevel;  // Instantaneous press before debounce.
         if (raw != rawPressed) {
             rawPressed = raw;
             lastChangeMs = now;
@@ -111,13 +109,13 @@ const char* calibrationSource = "bench fallback";
 
 /// Loads the current calibration from NVS, saving the bench fallback if needed.
 void loadCurrentCalibration() {
-    Preferences preferences;
+    Preferences preferences;  // Read/write access for loading or seeding calibration.
     if (!preferences.begin("battmon", false)) {
         return;
     }
 
-    constexpr char key[] = "current-cal-v1";
-    CurrentCalibration saved{};
+    constexpr char key[] = "current-cal-v1";  // Versioned calibration key in NVS.
+    CurrentCalibration saved{};  // Candidate zero and gain, validated together.
     if (preferences.getBytesLength(key) == sizeof(saved) &&
         preferences.getBytes(key, &saved, sizeof(saved)) == sizeof(saved) &&
         isfinite(saved.zeroCounts) && saved.zeroCounts >= 0.0f && saved.zeroCounts <= INT16_MAX &&
@@ -153,18 +151,18 @@ BatteryEstimate estimate;
 
 /// Integrates measured net amp-hours and supplies valid intervals to the estimate.
 struct ChargeCounter {
-    double netAmpHours = 0.0;
-    double savedAmpHours = 0.0;
-    bool gap = false;
-    int64_t previousSampleUs = -1;
-    float previousCurrent = NAN;
-    int64_t nextCheckpointUs = 0;
+    double netAmpHours = 0.0;       ///< Signed Ah integrated without profile corrections.
+    double savedAmpHours = 0.0;     ///< Last stored Ah total, used to avoid redundant writes.
+    bool gap = false;               ///< Whether the net total spans unmeasured time.
+    int64_t previousSampleUs = -1;  ///< Uptime in µs at the last poll, or −1 before the first.
+    float previousCurrent = NAN;    ///< Amps at the previous poll, or NaN when unavailable.
+    int64_t nextCheckpointUs = 0;   ///< Earliest next write attempt in µs since boot.
 
     /// Restores the saved net total and flags the unmeasured time since saving.
     void restore() {
-        Preferences preferences;
+        Preferences preferences;  // Read-only handle for restoring the net total.
         if (preferences.begin("battmon", true)) {
-            const double saved = preferences.getDouble("net-ah-v1", NAN);
+            const double saved = preferences.getDouble("net-ah-v1", NAN);  // Saved net Ah or NaN if absent.
             if (isfinite(saved)) {
                 netAmpHours = savedAmpHours = saved;
                 gap = true;
@@ -177,8 +175,10 @@ struct ChargeCounter {
     /// @param now Sample timestamp in microseconds since boot from esp_timer_get_time().
     /// @note Integration uses consecutive valid samples at most 45 seconds apart.
     void sample(const Measurements& values, int64_t now) {
-        const float current = values.current;
+        const float current = values.current;  // Signed amps at the end of this interval.
+        // Microseconds between polls, zero until a previous sample exists.
         const int64_t elapsedUs = previousSampleUs >= 0 ? now - previousSampleUs : 0;
+        // Both endpoints must be valid and close enough in time to integrate.
         const bool intervalValid = elapsedUs > 0 && isfinite(current) && isfinite(previousCurrent) &&
                                    elapsedUs <= sampleIntervalUs + sampleIntervalUs / 2;
         if (intervalValid) {
@@ -186,13 +186,13 @@ struct ChargeCounter {
         } else if (elapsedUs > 0 || !isfinite(current)) {
             gap = true;
         }
-        estimate.update(previousCurrent, current, elapsedUs, intervalValid, isfinite(values.voltage), now);
+        estimate.update(previousCurrent, current, elapsedUs, intervalValid, values.voltage, now);
         previousSampleUs = now;
         previousCurrent = current;
 
         if (now >= nextCheckpointUs && netAmpHours != savedAmpHours) {
             nextCheckpointUs = now + checkpointIntervalUs;
-            Preferences preferences;
+            Preferences preferences;  // Writable handle for this net Ah checkpoint.
             if (preferences.begin("battmon", false) &&
                 preferences.putDouble("net-ah-v1", netAmpHours) == sizeof(netAmpHours)) {
                 savedAmpHours = netAmpHours;
@@ -209,23 +209,24 @@ ChargeCounter charge;
 /// @return Readings in engineering units. Current requires a valid Hall supply,
 /// and power requires both valid voltage and current.
 Measurements sampleMeasurements() {
-    Measurements values;
+    Measurements values;  // Readings stay NaN until each measurement succeeds.
     if (!busReady) {
         return values;
     }
 
-    int16_t batteryCode;
+    int16_t batteryCode;  // Raw A1 count from the battery divider.
     if (battmon::readChannel(batteryChannel, batteryCode)) {
         values.voltage = max(0, static_cast<int>(batteryCode)) *
                          battmon::voltsPerCount * battmon::batteryDividerRatio;
     }
 
-    int16_t hallCode;
-    int16_t supplyCode;
+    int16_t hallCode;  // Raw A0 count from the Hall output divider.
+    int16_t supplyCode;  // Raw A2 count from the sensor supply divider.
     if (battmon::readChannel(hallChannel, hallCode) &&
         battmon::readChannel(supplyChannel, supplyCode)) {
+        // Sensor supply in volts before the A2 divider.
         const float supply = supplyCode * battmon::voltsPerCount / battmon::sensorSupplyDivider;
-        const float hallVoltage = hallCode * battmon::voltsPerCount;
+        const float hallVoltage = hallCode * battmon::voltsPerCount;  // Volts at the ADC input.
         if (supply >= 4.75f && supply <= 5.25f && hallVoltage >= 1.0f && hallVoltage <= 2.0f) {
             values.current = (currentCalibration.zeroCounts - hallCode) /
                              currentCalibration.countsPerAmp;
@@ -263,6 +264,7 @@ void printMeasurements(Print& output, const Measurements& values) {
 /// @param output Text destination.
 /// @param sampleTimeUs Sample time in monotonic microseconds since boot.
 void printSampleTime(Print& output, int64_t sampleTimeUs) {
+    // Whole seconds of uptime for the USB hours, minutes and seconds display.
     const auto seconds = static_cast<unsigned long long>(sampleTimeUs / 1000000);
     output.printf("Uptime: %02llu:%02llu:%02llu\n",
                   seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -308,21 +310,26 @@ bool handleSerial() {
     static size_t length = 0;
     /// Marks an overlong command for rejection at the next line ending.
     static bool overflow = false;
-    bool changed = false;
+    bool changed = false;  // Any command in this batch set a new charge baseline.
     while (Serial.available()) {
-        const char byte = Serial.read();
+        const char byte = Serial.read();  // Next USB command character.
         if (byte == 'c' && length == 0 && !overflow) {
             printCalibration();
         } else if (byte == '\r' || byte == '\n') {
             if (length > 0 || overflow) {
                 input[length] = '\0';
-                char profile[8], capacityText[24], percentText[24], extra;
-                bool saved = false;
+                char profile[8],        // Battery chemistry token for the set command.
+                     capacityText[24],  // Rated amp-hours before numeric validation.
+                     percentText[24],   // Known starting percentage as entered.
+                     extra;             // A fourth token makes the command invalid.
+                bool saved = false;  // Success flag for this command only.
                 if (!overflow && strncmp(input, "set ", 4) == 0 &&
                     sscanf(input + 4, "%7s %23s %23s %c", profile, capacityText, percentText, &extra) == 3) {
-                    char* capacityEnd;
-                    char* percentEnd;
+                    char* capacityEnd;  // First unparsed character of the Ah field.
+                    char* percentEnd;  // First unparsed character of the % field.
+                    // Rated bank capacity parsed in Ah.
                     const float capacity = strtof(capacityText, &capacityEnd);
+                    // Known starting state of charge in percent.
                     const float percent = strtof(percentText, &percentEnd);
                     if (capacityEnd != capacityText && *capacityEnd == '\0' &&
                         percentEnd != percentText && *percentEnd == '\0' &&
@@ -348,31 +355,13 @@ bool handleSerial() {
     return changed;
 }
 
-/// Classifies battery current using the firmware's idle threshold.
-/// @param current Signed amperes. Positive values mean charging.
-/// @return Charging, discharging, idle, or unavailable for non-finite input.
-battmonBle::Direction chargeDirection(float current) {
-    using battmonBle::Direction;
-    if (!isfinite(current)) {
-        return Direction::Unavailable;
-    }
-    if (current > idleThresholdAmps) {
-        return Direction::Charging;
-    }
-    if (current < -idleThresholdAmps) {
-        return Direction::Discharging;
-    }
-    return Direction::Idle;
-}
-
 /// @param current Signed battery current in amperes.
 /// @return A static label for the current's charge direction or availability.
 const char* directionLabel(float current) {
-    using battmonBle::Direction;
     switch (chargeDirection(current)) {
-        case Direction::Charging: return "Charging";
-        case Direction::Discharging: return "Discharging";
-        case Direction::Idle: return "Idle";
+        case ChargeDirection::Charging: return "Charging";
+        case ChargeDirection::Discharging: return "Discharging";
+        case ChargeDirection::Idle: return "Idle";
         default: return "Current unavailable";
     }
 }
@@ -386,14 +375,20 @@ void publishReport() {
         chargeDirection(latest.current));
 }
 
-/// The built-in GFX font uses a 6 by 8 pixel cell, including character spacing.
+/// Width in pixels of one unscaled GFX character, including spacing.
 constexpr int cellWidth = 6;
+/// @brief Height in pixels of one unscaled GFX character.
 constexpr int cellHeight = 8;
+/// @brief Horizontal inset in pixels on each side of the LCD.
 constexpr int margin = 3;
 
 /// Draw one line centered vertically at y. Shrink long messages to fit the LCD.
+/// @param text Single line to center horizontally.
+/// @param y Vertical midpoint of the line in pixels.
+/// @param size Preferred integer font scale before fitting.
+/// @param color RGB565 foreground color.
 void drawCentered(const char* text, int y, int size, uint16_t color = ST77XX_WHITE) {
-    const int width = cellWidth * strlen(text);
+    const int width = cellWidth * strlen(text);  // Unscaled width in pixels.
     while (size > 1 && width * size > screen.width() - 2 * margin) {
         --size;
     }
@@ -404,16 +399,20 @@ void drawCentered(const char* text, int y, int size, uint16_t color = ST77XX_WHI
 }
 
 /// Keep the value large and right aligned. Reduce the label first for wide values.
+/// @param y Vertical midpoint of this row in pixels.
+/// @param label Left-aligned measurement name.
+/// @param value Formatted reading to align against the right edge.
+/// @param color RGB565 label color, including the gap warning color.
 void drawHomeRow(int y, const char* label, const char* value, uint16_t color = ST77XX_CYAN) {
-    const int right = screen.width() - margin;
-    const int labelWidth = cellWidth * strlen(label);
-    const int valueWidth = cellWidth * strlen(value);
-    int size = 3;
+    const int right = screen.width() - margin;  // Exclusive right edge in pixels.
+    const int labelWidth = cellWidth * strlen(label);  // Label width at scale 1 in pixels.
+    const int valueWidth = cellWidth * strlen(value);  // Reading width at scale 1 in pixels.
+    int size = 3;  // Largest reading scale to try before fitting the label.
     while (size > 1 && labelWidth * 2 + valueWidth * size + 6 > right - margin) {
         --size;
     }
-    const int x = right - valueWidth * size;
-    const int labelSize = margin + labelWidth * 3 + 6 <= x ? 3 : 2;
+    const int x = right - valueWidth * size;  // Left edge of the scaled reading in pixels.
+    const int labelSize = margin + labelWidth * 3 + 6 <= x ? 3 : 2;  // Label scale with a 6 px gap.
     screen.setTextSize(labelSize);
     screen.setTextColor(color);
     screen.setCursor(margin, y - cellHeight * labelSize / 2);
@@ -425,6 +424,10 @@ void drawHomeRow(int y, const char* label, const char* value, uint16_t color = S
 }
 
 /// Format numeric readings consistently on the summary and detail pages.
+/// @param[out] text Destination buffer for the formatted reading.
+/// @param value Measurement in display units, or NaN if unavailable.
+/// @param signedValue Whether positive readings include a plus sign.
+/// @param suffix Unit text to append, including any separating space.
 void formatReading(char (&text)[32], double value, bool signedValue, const char* suffix = "") {
     if (isfinite(value)) {
         snprintf(text, sizeof(text), signedValue ? "%+.2f%s" : "%.2f%s", value, suffix);
@@ -436,10 +439,10 @@ void formatReading(char (&text)[32], double value, bool signedValue, const char*
 /// Five 27-pixel rows on the 240 by 135 pixel home screen.
 void drawHome() {
     drawCentered(directionLabel(latest.current), 14, 3, ST77XX_CYAN);
-    char text[32];
+    char text[32];  // Shared buffer for the charge percentage and each measurement.
     if (estimate.available()) {
         snprintf(text, sizeof(text), "%.1f%%", estimate.percent());
-        const bool gap = estimate.hasGap();
+        const bool gap = estimate.hasGap();  // Selects the warning label and color.
         drawHomeRow(41, gap ? "Est (gap)" : "Est", text, gap ? ST77XX_YELLOW : ST77XX_CYAN);
     } else {
         drawCentered("Estimate pending", 41, 3);
@@ -453,15 +456,19 @@ void drawHome() {
 }
 
 /// Give the selected measurement most of the screen on the individual D1 pages.
+/// @param label Measurement name above the value.
+/// @param suffix Unit text following the reading.
+/// @param value Reading in the displayed units, or NaN if unavailable.
+/// @param signedValue Whether positive readings include a plus sign.
 void drawDetail(const char* label, const char* suffix, double value, bool signedValue) {
     drawCentered(label, 24, 3, ST77XX_CYAN);
-    char text[32];
+    char text[32];  // Reading with the unit suffix for the large detail view.
     formatReading(text, value, signedValue, suffix);
     drawCentered(text, 81, 5);
 }
 
 void drawPage() {
-    char text[32];
+    char text[32];  // Formatted remaining charge and net Ah for the charge page.
     switch (page) {
         case Page::Home:
             drawHome();
@@ -485,7 +492,7 @@ void drawPage() {
             }
             snprintf(text, sizeof(text), "Net: %+.3f Ah", charge.netAmpHours);
             drawCentered(text, 89, 3);
-            if (charge.gap) {
+            if (estimate.available() ? estimate.hasGap() : charge.gap) {
                 drawCentered("Unmeasured gap", 118, 2, ST77XX_YELLOW);
             }
             break;
@@ -503,12 +510,12 @@ void drawPage() {
 /// Renders the active page, with the pairing prompt taking precedence while open.
 void drawScreen() {
     screen.fillScreen(ST77XX_BLACK);
-    const uint32_t pairingSeconds = battmonBle::pairingSeconds();
+    const uint32_t pairingSeconds = battmonBle::pairingSeconds();  // Zero selects the regular page.
     if (pairingSeconds > 0) {
         drawCentered("Pair with phone", 12, 2, ST77XX_CYAN);
         drawCentered(battmonBle::identifier(), 39, 3);
-        char text[24];
-        const uint32_t passkey = battmonBle::passkey();
+        char text[24];  // Scratch space for the six-digit code and countdown.
+        const uint32_t passkey = battmonBle::passkey();  // Pairing code or noPasskey while waiting.
         if (passkey != battmonBle::noPasskey) {
             snprintf(text, sizeof(text), "%06lu", static_cast<unsigned long>(passkey));
             drawCentered(text, 79, 5, ST77XX_YELLOW);
@@ -526,9 +533,9 @@ void drawScreen() {
 /// @param redraw Whether fresh readings or settings require a redraw when awake.
 /// @note A press that wakes the TFT is consumed before applying button actions.
 void updateDisplay(uint32_t now, bool redraw) {
-    const bool homePressed = homeButton.pressedNow(now);
-    const bool nextPressed = nextButton.pressedNow(now);
-    const bool pairPressed = pairButton.pressedNow(now);
+    const bool homePressed = homeButton.pressedNow(now);  // New D0 press to select Home.
+    const bool nextPressed = nextButton.pressedNow(now);  // New D1 press to advance one page.
+    const bool pairPressed = pairButton.pressedNow(now);  // New D2 press to time a pairing hold.
     if (homePressed || nextPressed || pairPressed) {
         lastActivityMs = now;
         if (!displayAwake) {
@@ -567,8 +574,8 @@ void updateDisplay(uint32_t now, bool redraw) {
     static uint32_t displayedSeconds = 0;
     /// Last pairing code seen by the display loop, including the no-code sentinel.
     static uint32_t displayedPasskey = battmonBle::noPasskey;
-    const uint32_t secondsLeft = battmonBle::pairingSeconds();
-    const uint32_t passkey = battmonBle::passkey();
+    const uint32_t secondsLeft = battmonBle::pairingSeconds();  // Current countdown, zero when closed.
+    const uint32_t passkey = battmonBle::passkey();  // Current code or the noPasskey sentinel.
     if (displayedSeconds != secondsLeft || displayedPasskey != passkey) {
         displayedSeconds = secondsLeft;
         displayedPasskey = passkey;
@@ -589,7 +596,9 @@ void updateDisplay(uint32_t now, bool redraw) {
 void setup() {
     // Ignore DTR/RTS reset sequences from serial monitors. Keep the upload touch.
     Serial.enableReboot(false);
+    // The USB callback passes the new serial line settings in data.
     Serial.onEvent(ARDUINO_USB_CDC_LINE_CODING_EVENT, [](void*, esp_event_base_t, int32_t, void* data) {
+        // Typed event payload containing the host's requested baud rate.
         const auto* event = static_cast<arduino_usb_cdc_event_data_t*>(data);
         if (event->line_coding.bit_rate == 1200) {
             usb_persist_restart(RESTART_BOOTLOADER);
@@ -625,13 +634,14 @@ void setup() {
 /// Services BLE, serial commands, measurement scheduling, and display input.
 void loop() {
     battmonBle::update();
-    const bool serialChanged = handleSerial();
+    const bool serialChanged = handleSerial();  // A USB command saved a new estimate.
+    // A successful BLE or USB change requests an immediate sample.
     const bool settingsChanged = battmonBle::processSettings(estimate) || serialChanged;
 
     /// Next regular poll deadline in microseconds since boot. Zero starts immediately.
     static int64_t nextSampleUs = 0;
-    const int64_t now = esp_timer_get_time();
-    const bool sampleDue = now >= nextSampleUs;
+    const int64_t now = esp_timer_get_time();  // Monotonic poll time in µs since boot.
+    const bool sampleDue = now >= nextSampleUs;  // Only a scheduled poll advances the deadline.
     if (sampleDue || settingsChanged) {
         // A new estimate needs a current baseline before the next regular poll.
         latest = sampleMeasurements();

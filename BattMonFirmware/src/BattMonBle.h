@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "ChargeDirection.h"
 
 class BatteryEstimate;
 
@@ -26,9 +27,6 @@ struct Report {
     bool reserveReached;  ///< The estimate is at or below the configured reserve.
 };
 
-/** @brief Charge direction values in wire order. */
-enum class Direction : uint8_t { Unavailable, Idle, Charging, Discharging };
-
 /**
  * @brief Initialize the BLE service from Arduino setup.
  *
@@ -46,7 +44,8 @@ void begin();
 void update();
 
 /// Respond to a protected settings request on the measurement loop.
-/// Returns true when a saved settings change needs a fresh report.
+/// @param[in,out] estimate Battery estimator that supplies reads and validates and saves writes.
+/// @return True when an accepted settings write needs a fresh report.
 bool processSettings(BatteryEstimate& estimate);
 
 /**
@@ -58,7 +57,7 @@ bool processSettings(BatteryEstimate& estimate);
  * into the most recent sample. Notifications require an authenticated
  * connection with an active subscription.
  */
-void publish(const Report& report, Direction direction);
+void publish(const Report& report, ChargeDirection direction);
 
 /** @brief Open a two-minute window for a new bond. */
 void startPairing();

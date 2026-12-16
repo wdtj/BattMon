@@ -13,8 +13,10 @@ void main() => runApp(const MyApp());
 
 /// Hosts the monitor screen and the app's light and dark themes.
 class MyApp extends StatelessWidget {
+  /// The optional [key] identifies the root widget when Flutter rebuilds it.
   const MyApp({super.key});
 
+  /// Installs the app themes and home screen at the root [context].
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -31,6 +33,7 @@ class MyApp extends StatelessWidget {
 
 /// Discovers a Feather, manages its connection, and displays its latest sample.
 class MonitorScreen extends StatefulWidget {
+  /// The optional [key] identifies this monitor among its siblings.
   const MonitorScreen({super.key});
 
   @override
@@ -49,17 +52,40 @@ class _MonitorScreenState extends State<MonitorScreen>
   /// Time after the last valid report before connected readings are marked stale.
   static const _staleAfter = Duration(seconds: 75);
 
+  /// Most recent scan results keyed by Bluetooth address.
   final _devices = <String, String>{};
+
+  /// Android bonds keyed by address, each with its display name.
   Map<String, String> _paired = {};
+
+  /// Allows one automatic reconnect when the first Android bond list arrives.
   bool _launchPending = defaultTargetPlatform == TargetPlatform.android;
+
+  /// Switches the monitor view to the connection and settings menu.
   bool _showSettings = false;
+
+  /// Listener for native events, absent on platforms without the Android bridge.
   StreamSubscription<dynamic>? _subscription;
+
+  /// Timer for the latest report, canceled on reconnect or disposal.
   Timer? _expiry;
+
+  /// Last decoded sample, kept after disconnect so it can be marked stale.
   BattMonReport? _report;
+
+  /// Connection or scan phase from the native Bluetooth bridge.
   String _status = 'idle';
+
+  /// Address chosen manually or restored from the last successful connection.
   String? _selectedAddress;
+
+  /// Message for the current connection problem, null when clear.
   String? _error;
+
+  /// Whether the latest sample expired while the phone was connected.
   bool _stale = false;
+
+  /// Active battery form, retained so a disconnect can immediately close it.
   MaterialPageRoute<bool>? _settingsRoute;
 
   /// Listens for Bluetooth events while the screen is mounted on Android.
@@ -70,6 +96,7 @@ class _MonitorScreenState extends State<MonitorScreen>
       WidgetsBinding.instance.addObserver(this);
       _subscription = _events.receiveBroadcastStream().listen(
         _handleEvent,
+        // Any stream error maps to the same Bluetooth availability message.
         onError: (Object error) {
           if (mounted) setState(() => _error = 'Bluetooth is unavailable.');
         },
@@ -77,6 +104,7 @@ class _MonitorScreenState extends State<MonitorScreen>
     }
   }
 
+  /// Refresh Android bonds when the app returns to the resumed [state].
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _invoke('refreshPaired');
@@ -98,8 +126,11 @@ class _MonitorScreenState extends State<MonitorScreen>
     if (!mounted || event is! Map) return;
     switch (event['type']) {
       case 'paired':
+        // The devices map pairs each bonded address with its display name.
         final devices = Map<String, String>.from(event['devices'] as Map);
+        // Last connected address, absent until the first successful connection.
         final last = event['lastAddress'] as String?;
+        // Capture launch eligibility before consuming the initial snapshot.
         final launch = _launchPending;
         _launchPending = false;
         setState(() {
@@ -122,19 +153,24 @@ class _MonitorScreenState extends State<MonitorScreen>
           _status = event['value'] as String;
           if (_status == 'connected') _showSettings = false;
         });
+        // Capture the active form route before a disconnect can close it.
         final route = _settingsRoute;
         if (_status != 'connected' && route != null && route.isActive) {
           // A settings form belongs only to the connection it was opened on.
           Navigator.of(context).removeRoute(route);
         }
       case 'device':
+        // The address identifies this scan result even if its name changes.
         final address = event['address'] as String;
+        // Advertised name for the device picker.
         final name = event['name'] as String;
         if (_devices[address] != name) {
           setState(() => _devices[address] = name);
         }
       case 'report':
+        // Unverified report payload supplied by the event channel.
         final bytes = event['value'];
+        // Decoded sample, or null for an unsupported payload or protocol.
         final reading = bytes is Uint8List ? BattMonReport.decode(bytes) : null;
         if (reading == null) {
           setState(() => _error = 'BattMon sent an unsupported reading.');
@@ -165,6 +201,7 @@ class _MonitorScreenState extends State<MonitorScreen>
     try {
       await _methods.invokeMethod<void>(command, parameters);
     } on PlatformException catch (error) {
+      // The native error may include a message intended for the phone user.
       if (mounted) setState(() => _error = error.message ?? 'Bluetooth error.');
     } on MissingPluginException {
       if (mounted) {
@@ -199,10 +236,13 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   Future<void> _openBatterySettings() async {
     if (_settingsRoute != null || _status != 'connected') return;
+    // A single route ties the settings form to this connection.
     final route = MaterialPageRoute<bool>(
+      // The form obtains its own context, so the builder context is unused.
       builder: (_) => const BatterySettingsScreen(),
     );
     _settingsRoute = route;
+    // Only a confirmed write returns true. Dismissing the form returns null.
     final saved = await Navigator.of(context).push(route);
     _settingsRoute = null;
     if (mounted && saved == true) {
@@ -223,26 +263,36 @@ class _MonitorScreenState extends State<MonitorScreen>
     bool signed = false,
   }) {
     if (value == null) return '—';
+    // Positive signed readings get an explicit plus, even within the idle range.
     final sign = signed && value > 0 ? '+' : '';
     return '$sign${value.toStringAsFixed(places)} $unit';
   }
 
   /// Used on first launch and in Settings once Android has a saved bond.
+  /// Use [context] for typography and error colors.
   List<Widget> _connectionControls(BuildContext context) {
+    // Typography inherited by the connection panel.
     final text = Theme.of(context).textTheme;
+    // Larger body text for instructions and errors.
     final messageStyle = text.bodyLarge?.copyWith(fontSize: 18);
+    // Shared label size for scan, connect, and disconnect actions.
     final buttonStyle = ButtonStyle(
       textStyle: WidgetStatePropertyAll(
         text.titleMedium?.copyWith(fontSize: 18),
       ),
     );
+    // An established connection can be disconnected.
     final connected = _status == 'connected';
+    // A pending connection or pairing attempt can be canceled.
     final linking = _status == 'connecting' || _status == 'pairing';
+    // Disable repeat scan requests while discovery is running.
     final scanning = _status == 'scanning';
+    // Prefer the selected name, falling back to a single saved monitor.
     final name =
         _paired[_selectedAddress] ??
         _devices[_selectedAddress] ??
         (_paired.length == 1 ? _paired.values.single : null);
+    // User-facing message for the current Bluetooth phase.
     final statusText = switch (_status) {
       'connected' => 'Connected',
       'connecting' => 'Connecting…',
@@ -272,6 +322,7 @@ class _MonitorScreenState extends State<MonitorScreen>
           label: Text(connected ? 'Disconnect' : 'Cancel'),
         )
       else ...[
+        // Each bonded device provides the address and button label.
         for (final device in _paired.entries)
           FilledButton.icon(
             style: buttonStyle,
@@ -297,6 +348,7 @@ class _MonitorScreenState extends State<MonitorScreen>
           icon: const Icon(Icons.bluetooth_searching),
           label: const Text('Find BattMon'),
         ),
+        // Each scan result supplies an address and name for a new pairing.
         for (final device in _devices.entries)
           if (!_paired.containsKey(device.key))
             ListTile(
@@ -312,10 +364,13 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   void _closeSettings() => setState(() => _showSettings = false);
 
+  /// Build the settings menu in [context] alongside the connection controls.
   Widget _settingsMenu(BuildContext context) {
+    // Battery settings require a live link to read and write the module.
     final connected = _status == 'connected';
     return PopScope(
       canPop: false,
+      // If didPop is false, handle Back locally and ignore the route result.
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _closeSettings();
       },
@@ -353,14 +408,21 @@ class _MonitorScreenState extends State<MonitorScreen>
     );
   }
 
+  /// Present the current readings or connection menu in [context].
   @override
   Widget build(BuildContext context) {
     if (_showSettings) return _settingsMenu(context);
+    // Typography for the monitor title and status messages.
     final text = Theme.of(context).textTheme;
+    // Readable status text shared by warnings and connection prompts.
     final messageStyle = text.bodyLarge?.copyWith(fontSize: 18);
+    // Snapshot of the last report for all rows in this build.
     final reading = _report;
+    // A live link permits fresh readings and connection errors.
     final connected = _status == 'connected';
+    // A live or saved monitor moves connection controls into Settings.
     final paired = connected || _paired.isNotEmpty;
+    // Display label for the reported direction, with a dash if unavailable.
     final direction = switch (reading?.direction) {
       ChargeDirection.idle => 'Idle',
       ChargeDirection.charging => 'Charging',
@@ -453,11 +515,16 @@ class _MonitorScreenState extends State<MonitorScreen>
 
 /// Keeps the full value readable when larger system fonts need a second line.
 class _ReadingRow extends StatelessWidget {
+  /// Pair a measurement [label] with its formatted [value].
   const _ReadingRow(this.label, this.value);
 
+  /// Name of the measurement shown on this row.
   final String label;
+
+  /// Formatted reading with units, or a status when unavailable.
   final String value;
 
+  /// Lay out both texts within the available width at [context].
   @override
   Widget build(BuildContext context) {
     return MergeSemantics(
