@@ -31,9 +31,291 @@ Uint8List _dischargeFrame() {
   return frame.buffer.asUint8List();
 }
 
+/// Replay an existing native connection after Android recreates its activity.
+Future<MockStreamHandlerEventSink> _connected(
+  WidgetTester tester, {
+  bool notifications = true,
+  bool support = true,
+  int ageMs = 0,
+  List<String>? calls,
+}) async {
+  late MockStreamHandlerEventSink events;
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(const MethodChannel('battmon/bluetooth'), (
+    call,
+  ) async {
+    calls?.add(call.method);
+    return null;
+  });
+  messenger.setMockStreamHandler(
+    _events,
+    MockStreamHandler.inline(
+      onListen: (_, sink) {
+        events = sink;
+        sink.success({'type': 'status', 'value': 'connected', 'address': 'AA'});
+        sink.success({
+          'type': 'report',
+          'value': _dischargeFrame(),
+          'ageMs': ageMs,
+        });
+        sink.success({'type': 'alertSupport', 'enabled': support});
+        sink.success(_paired);
+        sink.success({'type': 'notifications', 'enabled': notifications});
+      },
+    ),
+  );
+  await tester.pumpWidget(const MyApp());
+  await tester.pumpAndSettle();
+  return events;
+}
+
+Map<String, Object> _alert(
+  String kind,
+  int id, {
+  bool active = false,
+  bool missed = true,
+  String address = 'AA',
+}) => {
+  'type': 'alert',
+  'kind': kind,
+  'address': address,
+  'id': id,
+  'active': active,
+  'missed': missed,
+};
+
 /// Each widget test uses its `tester` to drive Flutter and intercept Android
 /// events. Stream listeners ignore the unused subscription arguments.
 void main() {
+  testWidgets('Connected monitors share a validated name and can reset it', (
+    tester,
+  ) async {
+    final events = await _connected(tester);
+    final writes = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('battmon/bluetooth'),
+      (call) async {
+        expect(call.method, 'renameMonitor');
+        writes.add(call.arguments);
+        if (writes.length == 1) {
+          throw PlatformException(code: 'write', message: 'Could not save.');
+        }
+        return null;
+      },
+    );
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    final rename = find.byTooltip('Rename monitor');
+    expect(rename, findsNothing);
+    events.success({'type': 'nameSupport', 'enabled': true});
+    await tester.pumpAndSettle();
+    await tester.tap(rename);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('all paired phones'), findsOneWidget);
+    expect(find.text('Reset'), findsNothing);
+    final field = find.byType(EditableText);
+    for (final invalid in ['   ', 'Bank\nOne', 'Bank\u007f', 'é' * 13]) {
+      await tester.enterText(field, invalid);
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(writes, isEmpty);
+    }
+    await tester.enterText(field, '  House bank  ');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not save.'), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(writes.last, {'address': 'AA', 'name': 'House bank'});
+    expect(find.text('House bank'), findsOneWidget);
+    expect(find.text('BattMon-1234'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('House bank'), findsOneWidget);
+    expect(find.text('BattMon-1234'), findsOneWidget);
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(rename);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reset'));
+    await tester.pumpAndSettle();
+    expect(writes.last, {'address': 'AA', 'name': ''});
+    expect(find.text('House bank'), findsNothing);
+    expect(find.text('BattMon-1234'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'Paired picker distinguishes identical names by factory identifier',
+    (tester) async {
+      final events = await _connected(tester);
+      events.success({'type': 'nameSupport', 'enabled': true});
+      events.success({'type': 'status', 'value': 'idle'});
+      events.success({
+        ..._paired,
+        'devices': {'AA': 'BattMon-1234', 'BB': 'BattMon-5678'},
+        'nicknames': {'AA': 'House', 'BB': 'House'},
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Rename monitor'), findsNothing);
+      expect(find.text('Connect to House'), findsNWidgets(2));
+      expect(find.text('BattMon-1234'), findsOneWidget);
+      expect(find.text('BattMon-5678'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Missed alerts distinguish recovery, deduplicate, and stay with a monitor',
+    (tester) async {
+      final events = await _connected(tester);
+      events.success(_alert('lowVoltage', 1, active: true));
+      events.success(_alert('highVoltage', 2));
+      events.success(_alert('lowCharge', 3, address: 'BB'));
+      await tester.pumpAndSettle();
+      expect(find.text('Low battery voltage'), findsOneWidget);
+      expect(find.text('Missed alert · Still active'), findsOneWidget);
+      expect(find.text('High battery voltage · Cleared'), findsOneWidget);
+      expect(find.textContaining('Low battery charge'), findsNothing);
+
+      await tester.tap(find.text('Dismiss'));
+      events.success(_alert('highVoltage', 2));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('High battery voltage'), findsNothing);
+      expect(find.text('Low battery voltage'), findsOneWidget);
+
+      events.success({'type': 'report', 'value': _dischargeFrame()});
+      events.success(_alert('highVoltage', 4));
+      await tester.pumpAndSettle();
+      expect(find.text('Missed alert · Still active'), findsNothing);
+      expect(find.text('Low battery voltage · Cleared'), findsOneWidget);
+      expect(find.text('High battery voltage · Cleared'), findsOneWidget);
+
+      events.success({'type': 'status', 'value': 'idle'});
+      await tester.pumpAndSettle();
+      expect(find.text('Readings are stale.'), findsOneWidget);
+      events.success({'type': 'status', 'value': 'connected', 'address': 'BB'});
+      events.success({'type': 'report', 'value': _dischargeFrame()});
+      await tester.pumpAndSettle();
+      expect(find.text('Missed alerts'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Extended idle polling adjusts freshness until the next regular report',
+    (tester) async {
+      final events = await _connected(tester);
+      final idle = ByteData.sublistView(_dischargeFrame())
+        ..setUint8(1, 0x0f)
+        ..setUint8(2, ChargeDirection.idle.index)
+        ..setInt16(6, 0, Endian.little)
+        ..setUint32(14, 0x40000078, Endian.little);
+      events.success({
+        'type': 'report',
+        'value': idle.buffer.asUint8List(),
+        'ageMs': 160000,
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Idle polling every 120 seconds.'), findsOneWidget);
+      expect(find.text('Readings are stale.'), findsNothing);
+      await tester.pump(const Duration(seconds: 6));
+      expect(find.text('Readings are stale.'), findsOneWidget);
+      events.success({'type': 'report', 'value': _dischargeFrame()});
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Idle polling'), findsNothing);
+      await tester.pump(const Duration(seconds: 76));
+      expect(find.text('Readings are stale.'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Alert events do not reset the age of replayed background readings',
+    (tester) async {
+      final calls = <String>[];
+      final events = await _connected(tester, ageMs: 72000, calls: calls);
+      expect(calls, isEmpty);
+      expect(find.text('Readings are stale.'), findsNothing);
+      await tester.pump(const Duration(seconds: 2));
+      events.success(_alert('lowCharge', 100, active: true, missed: false));
+      await tester.pumpAndSettle();
+      expect(find.text('Low battery charge'), findsOneWidget);
+      expect(find.textContaining('Missed alert'), findsNothing);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('Readings are stale.'), findsOneWidget);
+      events.success({
+        'type': 'report',
+        'value': _dischargeFrame(),
+        'ageMs': 80000,
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Readings are stale.'), findsOneWidget);
+      expect(find.textContaining('Low battery charge'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Android notification preferences and warnings fit a narrow screen',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 760);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final calls = <String>[];
+      final events = await _connected(
+        tester,
+        notifications: false,
+        calls: calls,
+      );
+      events.success(_alert('lowVoltage', 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Low battery voltage · Cleared'), findsOneWidget);
+      await tester.tap(find.text('Notifications off · Open settings'));
+      await tester.pumpAndSettle();
+      expect(calls, ['notificationSettings']);
+      events.success({'type': 'notifications', 'enabled': true});
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Notifications off'), findsNothing);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('Allowed in Android settings'), findsOneWidget);
+      events.success(_alert('lowCharge', 6, active: true, missed: false));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(find.text('Low battery charge'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('Legacy firmware does not prompt for unsupported alerts', (
+    tester,
+  ) async {
+    await _connected(tester, notifications: false, support: false);
+    expect(find.textContaining('Notifications off'), findsNothing);
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('does not support missed alerts'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('Voltage warnings survive unavailable measurements', () {
+    final bytes = Uint8List(18)..[0] = 1;
+    expect(BattMonReport.decode(bytes)?.voltageWarning, isNull);
+    bytes[3] = 1;
+    expect(BattMonReport.decode(bytes)?.voltageWarning, 'Low battery voltage');
+    bytes[3] = 2;
+    expect(BattMonReport.decode(bytes)?.voltageWarning, 'High battery voltage');
+  });
   testWidgets('An unpaired phone shows first-time setup on the monitor', (
     tester,
   ) async {
@@ -124,6 +406,43 @@ void main() {
     expect(calls.last.arguments, {'address': 'AA'});
   });
 
+  testWidgets(
+    'Charge bar fills behind the value and hides for a pending estimate',
+    (tester) async {
+      final events = await _connected(tester);
+      final fill = find.byKey(const Key('chargeFill'));
+      Future<void> charge(int? hundredths, {bool low = false}) async {
+        final frame = _dischargeFrame();
+        if (hundredths == null) {
+          frame[1] &= ~0x08;
+        } else {
+          ByteData.sublistView(frame).setUint16(12, hundredths, Endian.little);
+        }
+        if (low) frame[1] |= 0x80;
+        events.success({'type': 'report', 'value': frame});
+        await tester.pumpAndSettle();
+      }
+
+      await charge(10000);
+      final full = tester.getRect(fill);
+      final normal = tester.widget<ColoredBox>(fill).color;
+      expect(full.width, greaterThan(0));
+      expect(full.contains(tester.getCenter(find.text('100.0 %'))), isTrue);
+      await charge(5000);
+      expect(tester.getRect(fill).left, full.left);
+      expect(tester.getSize(fill).width, closeTo(full.width / 2, 0.01));
+      await charge(1000, low: true);
+      expect(tester.widget<ColoredBox>(fill).color, isNot(normal));
+      await charge(0, low: true);
+      expect(tester.getSize(fill).width, 0);
+      expect(find.text('0.0 %'), findsOneWidget);
+      await charge(null);
+      expect(fill, findsNothing);
+      expect(find.text('Pending'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('Large readings fit a narrow screen with scaled text', (
     tester,
   ) async {
@@ -139,13 +458,19 @@ void main() {
         // The events sink supplies a connected status and a sample for layout.
         onListen: (_, events) {
           events.success({'type': 'status', 'value': 'connected'});
-          events.success({'type': 'report', 'value': _dischargeFrame()});
+          final frame = _dischargeFrame();
+          frame[1] |= 0x80;
+          frame[3] = 1;
+          ByteData.sublistView(frame).setUint16(12, 1500, Endian.little);
+          events.success({'type': 'report', 'value': frame});
         },
       ),
     );
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
+    expect(find.text('Low battery charge'), findsOneWidget);
+    expect(find.text('Low battery voltage'), findsOneWidget);
     // Locate the current value for visibility and font-size checks.
     final current = find.text('-1.06 A');
     await tester.ensureVisible(current);
@@ -188,6 +513,51 @@ void main() {
     expect(find.text('-2.51 W'), findsOneWidget);
     expect(find.text('—'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Charging shows time to full even below reserve', (tester) async {
+    final events = await _connected(tester);
+    final frame = ByteData.sublistView(_dischargeFrame())
+      ..setUint8(1, 0x4f)
+      ..setUint8(2, ChargeDirection.charging.index)
+      ..setInt16(6, 800, Endian.little)
+      ..setInt32(8, 105680, Endian.little)
+      ..setUint16(12, 1500, Endian.little);
+    for (final entry in {
+      0: '—', // Older firmware.
+      0x80000087: '2 h 15 min',
+      0x8000003c: '1 h',
+      0x80000023: '35 min',
+      0x80000000: 'Full',
+    }.entries) {
+      frame.setUint32(14, entry.key, Endian.little);
+      events.success({'type': 'report', 'value': frame.buffer.asUint8List()});
+      await tester.pumpAndSettle();
+      expect(find.text('Estimated time to full'), findsOneWidget);
+      expect(find.text(entry.value), findsOneWidget);
+      expect(find.text('Estimated runtime'), findsNothing);
+      expect(find.text('Reserve reached'), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('Time to full requires charging, valid inputs and a tagged field', () {
+    final frame = ByteData.sublistView(_dischargeFrame())
+      ..setUint8(2, ChargeDirection.charging.index)
+      ..setUint32(14, 0x8000005a, Endian.little);
+    BattMonReport decode() => BattMonReport.decode(frame.buffer.asUint8List())!;
+    for (final flags in [0x0e, 0x0d, 0x07, 0x1f]) {
+      frame.setUint8(1, flags);
+      expect(decode().minutesToFull, isNull);
+      expect(decode().runtime, isNull);
+    }
+    frame.setUint8(1, 0x0f);
+    expect(decode().minutesToFull, 90);
+    frame.setUint8(2, ChargeDirection.idle.index);
+    expect(decode().minutesToFull, isNull);
+    frame.setUint8(2, ChargeDirection.charging.index);
+    frame.setUint32(14, 90, Endian.little);
+    expect(decode().minutesToFull, isNull);
   });
 
   test('Decodes signed discharge and estimated runtime', () {

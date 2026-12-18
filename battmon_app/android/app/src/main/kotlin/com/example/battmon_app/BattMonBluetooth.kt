@@ -27,6 +27,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.provider.Settings
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
@@ -39,6 +40,7 @@ import java.util.UUID
  * The `battmon/bluetooth` method channel accepts `refreshPaired`, `scan`, `connect` with a
  * paired or discovered device's `address`, and `disconnect`. The method return acknowledges the
  * command. Scan and connection results arrive asynchronously on `battmon/bluetooth/events`.
+ * `renameMonitor` verifies the saved UTF-8 name on the connected monitor before replying.
  * `readSettings` and `writeSettings` return the settings bytes read from the Feather.
  * A write takes a Uint8List and waits for a successful write response before reading back.
  *
@@ -52,11 +54,10 @@ import java.util.UUID
  * Bridge state and event delivery are confined to the Android main thread. Scan and
  * GATT callbacks post their work to [handler] and ignore work from replaced sessions.
  *
- * @param activity activity that hosts the channels and handles runtime permission prompts
- * @param messenger Flutter engine messenger used to register the channels
+ * The application context owns receiver and GATT lifetimes. Only attach/detach hold UI references.
  */
 @SuppressLint("MissingPermission")
-internal class BattMonBluetooth(private val activity: Activity, messenger: BinaryMessenger) :
+internal class BattMonBluetooth(private val context: Context) :
     EventChannel.StreamHandler {
     private companion object {
         /** UUID of the Feather service used for scan filtering and GATT service discovery. */
@@ -68,10 +69,18 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         /** UUID for authenticated battery settings reads and writes. */
         val SETTINGS = UUID.fromString("6fc1c0a2-38de-4be4-bc17-c459c77d9960")
 
+        /** Per-bonded-phone pending warnings and acknowledgments. */
+        val ALERTS = UUID.fromString("6fc1c0a3-38de-4be4-bc17-c459c77d9960")
+        val NAME = UUID.fromString("6fc1c0a4-38de-4be4-bc17-c459c77d9960")
+        const val NOTIFICATION_REQUEST = 502
+
         /** Check the length of [bytes] against the protocol version in the first byte. */
         fun validSettingsPacket(bytes: ByteArray) = when (bytes.firstOrNull()?.toInt()) {
             1 -> bytes.size == 10
             2 -> bytes.size == 18
+            3 -> bytes.size == 26
+            4 -> bytes.size == 30
+            5 -> bytes.size == 34
             else -> false
         }
 
@@ -90,16 +99,18 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         const val BLUETOOTH_OFF = "Turn on Bluetooth to find BattMon."
     }
 
-    /** Incoming Flutter commands and their individual replies. */
-    private val methods = MethodChannel(messenger, "battmon/bluetooth")
-    /** Stream of bond, scan, connection, reading and error events for Flutter. */
-    private val events = EventChannel(messenger, "battmon/bluetooth/events")
+    private var activity: Activity? = null
+    private var visible = false
+    private var methods: MethodChannel? = null
+    private var events: EventChannel? = null
+    private var lastReport: ByteArray? = null
+    private var lastReportAt = 0L
     /** Main thread queue for Bluetooth callbacks, retries and timeouts. */
     private val handler = Handler(Looper.getMainLooper())
     /** System provider of the phone's Bluetooth adapter, absent on unsupported devices. */
-    private val manager = activity.getSystemService(BluetoothManager::class.java)
+    private val manager = context.getSystemService(BluetoothManager::class.java)
     /** Private store of verified monitor addresses, the last bond list and the last selection. */
-    private val monitors = activity.getSharedPreferences("battmon_monitors", Context.MODE_PRIVATE)
+    private val monitors = context.getSharedPreferences("battmon_monitors", Context.MODE_PRIVATE)
     /** Nearby devices indexed by Bluetooth address for the most recent scan. */
     private val discovered = mutableMapOf<String, BluetoothDevice>()
     /** Current Flutter event subscriber, null between subscriptions. */
@@ -135,11 +146,32 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     private var settingsState = SettingsState.NOT_READY
     /** Flutter reply retained through the whole settings transaction, null when idle. */
     private var settingsReply: MethodChannel.Result? = null
+    /** Android allows one outstanding ATT operation. A settings transaction keeps its slot
+     * until readback. An alert read and its matching ACK likewise run together. */
+    private enum class SyncAction { IDLE, READ_NAME, READ_ALERTS, ACK_ALERTS }
+    private var nameCharacteristic: BluetoothGattCharacteristic? = null
+    private var nameDue = false
+    private var nameReadable = false
+    private var renameTarget: String? = null
+    private var alerts: BluetoothGattCharacteristic? = null
+    private var syncAction = SyncAction.IDLE
+    private var alertsDue = false
+    private var inbox: AlertInbox? = null
+    private var deferredSettings: (() -> Unit)? = null
+    private val syncTimeout = Runnable {
+        // A late callback must not acknowledge a different snapshot.
+        fail("Monitor synchronization timed out. Reconnect to BattMon to retry.")
+    }
+
     /** Fifteen-second deadline shared by the request and any confirmation read. */
     private val settingsTimeout = Runnable {
         // Android does not identify individual requests in callbacks. A late response must
         // never complete a newer request. Keep receiving reports until the user reconnects.
         // Detached reply for the expired request, if still pending.
+        if (renameTarget != null) {
+            fail("Monitor name update timed out. Reconnect to check the saved name.")
+            return@Runnable
+        }
         val reply = finishSettings(SettingsState.TIMED_OUT)
         reply?.error("settings_timeout", "Settings timed out. Reconnect and check the saved values.", null)
     }
@@ -189,17 +221,48 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            activity.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
+            context.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
         } else {
-            activity.registerReceiver(bondReceiver, filter)
+            context.registerReceiver(bondReceiver, filter)
         }
-        events.setStreamHandler(this)
+    }
+
+    fun attach(host: Activity, messenger: BinaryMessenger) {
+        activity?.let { releaseUi() }
+        activity = host
+        events = EventChannel(messenger, "battmon/bluetooth/events")
+        methods = MethodChannel(messenger, "battmon/bluetooth")
+        events?.setStreamHandler(this)
         // call holds Flutter's method and arguments. result completes that call exactly once.
-        methods.setMethodCallHandler { call, result ->
+        methods?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "refreshPaired" -> refreshPaired()
+                "notificationSettings" -> {
+                    val intent = if (Build.VERSION.SDK_INT >= 26) {
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    } else {
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                            .setData(android.net.Uri.parse("package:${context.packageName}"))
+                    }
+                    host.startActivity(intent)
+                }
                 "scan" -> scan()
                 "connect" -> connect(call.argument<String>("address"))
+                "renameMonitor" -> {
+                    val address = call.argument<String>("address")
+                    val name = call.argument<String>("name")
+                    val bytes = name?.let(MonitorNamePacket::encode)
+                    when {
+                        name == null || bytes == null -> result.error(
+                            "invalid_name", "Use a name of up to 24 UTF-8 bytes, or clear it to reset.", null
+                        )
+                        address == null || address != connection?.device?.address ->
+                            result.error("disconnected", "Reconnect to the selected BattMon first.", null)
+                        else -> requestSettings(result, bytes, name)
+                    }
+                    return@setMethodCallHandler
+                }
                 "readSettings" -> return@setMethodCallHandler requestSettings(result, null)
                 "writeSettings" -> {
                     // Binary settings supplied as a Dart Uint8List, null for a different argument type.
@@ -207,7 +270,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
                     if (bytes == null || !validSettingsPacket(bytes)) {
                         result.error(
                             "invalid_settings",
-                            "Expected a 10-byte version 1 or 18-byte version 2 settings packet.", null
+                            "Invalid settings packet length or version.", null
                         )
                     } else {
                         requestSettings(result, bytes)
@@ -236,28 +299,77 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
      */
     override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) {
         sink = eventSink
+        // Replay the connection first so a new Flutter engine will not initiate a second link.
+        val gatt = connection
+        if (gatt != null && lastReport != null) {
+            emit("status", "value" to "connected", "address" to gatt.device.address)
+            emit("report", "value" to lastReport, "ageMs" to (SystemClock.elapsedRealtime() - lastReportAt))
+            emit("alertSupport", "enabled" to (alerts != null))
+            if (syncAction != SyncAction.READ_NAME || nameReadable) {
+                emit("nameSupport", "enabled" to nameReadable)
+            }
+        }
         refreshPaired()
+        notificationStatus()
+        if (visible) {
+            requestNotifications()
+            requestAlerts()
+        }
     }
 
-    /**
-     * Stops discovery and closes the connection when Flutter releases the event stream.
-     *
-     * @param arguments optional EventChannel cancellation arguments
-     */
     override fun onCancel(arguments: Any?) {
         sink = null
         stopScan()
-        closeConnection()
     }
 
-    /** Tears down the bridge, including its broadcast receiver and Flutter channel handlers. */
-    fun close() {
-        closed = true
+    private fun releaseUi() {
+        visible = false
         onCancel(null)
-        activity.unregisterReceiver(bondReceiver)
-        methods.setMethodCallHandler(null)
-        events.setStreamHandler(null)
+        methods?.setMethodCallHandler(null)
+        events?.setStreamHandler(null)
+        methods = null
+        events = null
+        activity = null
+        settingsReply = null
     }
+
+    fun detach(host: Activity) {
+        if (host !== activity) return
+        releaseUi()
+        if (MonitoringService.session !== this || lastReport == null) closeConnection()
+    }
+
+    /** Defer unacknowledged warnings until there is a UI or system notification destination. */
+    fun visibilityChanged(host: Activity, resumed: Boolean) {
+        if (host !== activity) return
+        visible = resumed
+        if (resumed) {
+            notificationStatus()
+            if (connection != null) startMonitoring()
+            requestNotifications()
+            requestAlerts()
+        }
+    }
+
+    private fun notificationStatus() {
+        emit("notifications", "enabled" to MonitoringService.alertsEnabled(context))
+    }
+
+    private fun requestNotifications() {
+        if (!visible || sink == null || alerts == null || lastReport == null || Build.VERSION.SDK_INT < 33 ||
+            granted(Manifest.permission.POST_NOTIFICATIONS) || monitors.getBoolean("notificationPrompt", false)) return
+        val host = activity ?: return
+        monitors.edit().putBoolean("notificationPrompt", true).apply()
+        host.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+    }
+
+    private fun startMonitoring() {
+        if (visible && !MonitoringService.start(context, this)) {
+            emit("error", "value" to "Android could not start background monitoring.")
+        }
+    }
+
+    fun serviceStopped() = fail("Android stopped background monitoring. Check Bluetooth permission and reconnect.")
 
     /** Returns the runtime permissions for foreground discovery on this Android version. */
     private fun requiredPermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 31) {
@@ -272,6 +384,11 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
      * @param requestCode code supplied by the activity's Android permission callback
      */
     fun permissionResult(requestCode: Int) {
+        if (requestCode == NOTIFICATION_REQUEST) {
+            notificationStatus()
+            requestAlerts()
+            return
+        }
         if (closed || requestCode != PERMISSION_REQUEST || !permissionPending) return
         permissionPending = false
         // Capture the requested monitor before clearing the prompt state. Null resumes discovery.
@@ -289,9 +406,17 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
 
     /** Whether Android currently grants the manifest [permission] to this app. */
     private fun granted(permission: String) =
-        activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     private fun canConnect() = Build.VERSION.SDK_INT < 31 || granted(Manifest.permission.BLUETOOTH_CONNECT)
+
+    private fun nickname(address: String) = monitors.getString("nickname:$address", null)
+
+    private fun rememberName(device: BluetoothDevice, name: String) {
+        if (name == nickname(device.address).orEmpty()) return
+        monitors.edit().putString("nickname:${device.address}", name.ifEmpty { null }).apply()
+        refreshPaired(device)
+    }
 
     /** Reconstruct the factory name from the final two octets of the Bluetooth [address]. */
     private fun monitorName(address: String) = "BattMon-${address.takeLast(5).replace(":", "")}"
@@ -319,7 +444,8 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
                     // Trusted name format for recognizing a monitor after an app upgrade.
                     val name = device.name?.takeIf(MONITOR_NAME::matches)
                     if (name != null || device.address in verified) {
-                        names[device.address] = name ?: monitorName(device.address)
+                        // The scan response may be a nickname, even one that looks like a factory ID.
+                        names[device.address] = monitorName(device.address)
                         true
                     } else false
                 }?.associateBy { it.address }?.takeIf { adapter.isEnabled }
@@ -352,7 +478,11 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
                 .apply()
         }
         emit(
-            "paired", "devices" to names, "lastAddress" to (remembered ?: names.keys.singleOrNull()),
+            "paired", "devices" to names,
+            "nicknames" to names.keys.mapNotNull { address ->
+                nickname(address)?.let { name -> address to name }
+            }.toMap(),
+            "lastAddress" to (remembered ?: names.keys.singleOrNull()),
             "bluetoothOn" to (devices != null)
         )
         return devices.orEmpty()
@@ -363,9 +493,9 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     private fun locationAvailableForScan(): Boolean = when {
         Build.VERSION.SDK_INT >= 31 -> true
         Build.VERSION.SDK_INT >= 28 ->
-            activity.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
+            context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
         else -> Settings.Secure.getInt(
-            activity.contentResolver, Settings.Secure.LOCATION_MODE, Settings.Secure.LOCATION_MODE_OFF
+            context.contentResolver, Settings.Secure.LOCATION_MODE, Settings.Secure.LOCATION_MODE_OFF
         ) != Settings.Secure.LOCATION_MODE_OFF
     }
 
@@ -380,7 +510,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         val missing = requiredPermissions().filterNot(::granted)
         if (missing.isNotEmpty()) {
             permissionPending = true
-            activity.requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST)
+            activity?.requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST)
             return
         }
         // Android exposes a BLE scanner while Bluetooth is available and enabled.
@@ -467,7 +597,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         if (Build.VERSION.SDK_INT >= 31 && !canConnect()) {
             permissionPending = true
             pendingAddress = address
-            activity.requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), PERMISSION_REQUEST)
+            activity?.requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), PERMISSION_REQUEST)
             return
         }
         // Currently bonded BattMon peers, indexed by address for direct reconnection.
@@ -486,9 +616,10 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
             if (retry && !bonded) return fail("BattMon is no longer paired. Scan to pair again.")
             mayRetryConnection = bonded && !retry
             status("connecting")
-            connection = device.connectGatt(activity, false, gattCallbacks, BluetoothDevice.TRANSPORT_LE)
+            connection = device.connectGatt(context, false, gattCallbacks, BluetoothDevice.TRANSPORT_LE)
             if (connection == null) return fail("Could not start the Bluetooth connection.")
             handler.postDelayed(connectionTimeout, 60000)
+            startMonitoring()
         } catch (_: SecurityException) {
             // Android denied access to the device or connection.
             fail("Bluetooth permission is required to connect.")
@@ -525,6 +656,21 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         pendingAddress = null
         waitingForBond = false
         report = null
+        lastReport = null
+        alerts = null
+        nameCharacteristic = null
+        nameDue = false
+        nameReadable = false
+        syncAction = SyncAction.IDLE
+        inbox = null
+        alertsDue = false
+        deferredSettings = null
+        handler.removeCallbacks(syncTimeout)
+        MonitoringService.stop(context, this)
+        if (activity == null && !closed) {
+            closed = true
+            context.unregisterReceiver(bondReceiver)
+        }
         // Save the old client for cleanup after invalidating its queued callbacks.
         val gatt = connection
         connection = null
@@ -553,10 +699,17 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
                         closeConnection()
                         status("idle")
                     }
-                    state == BluetoothProfile.STATE_CONNECTED && !gatt.discoverServices() ->
+                    state == BluetoothProfile.STATE_CONNECTED && !gatt.requestMtu(64) && !gatt.discoverServices() ->
                         fail("Could not discover the BattMon service.")
                     else -> Unit
                 }
+            }
+        }
+
+        // Version 5 needs 34 payload bytes in a single acknowledged write.
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            withConnection(gatt) {
+                if (report == null && !gatt.discoverServices()) fail("Could not discover the BattMon service.")
             }
         }
 
@@ -566,6 +719,18 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
                 if (retryInitialConnection(gatt, result)) return@withConnection
                 mayRetryConnection = false
                 report = gatt.getService(SERVICE)?.getCharacteristic(REPORT)
+                nameCharacteristic = gatt.getService(SERVICE)?.getCharacteristic(NAME)
+                alerts = gatt.getService(SERVICE)?.getCharacteristic(ALERTS)
+                if (alerts != null) {
+                    val address = gatt.device.address
+                    fun key(warning: Warning) = "received:$address:${warning.kind}"
+                    // The ACK can be sent only after receipt survives a process restart.
+                    inbox = AlertInbox(
+                        { warning -> monitors.getLong(key(warning), 0L) },
+                        { warning, id -> monitors.edit().putLong(key(warning), id).commit() }
+                    )
+                }
+                emit("alertSupport", "enabled" to (alerts != null))
                 if (result != BluetoothGatt.GATT_SUCCESS || report == null) {
                     fail("BattMon’s readings service was not found.")
                 } else if (gatt.device.bondState == BluetoothDevice.BOND_BONDED) {
@@ -608,11 +773,19 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
             gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, result: Int
         ) {
             withConnection(gatt) {
-                if (characteristic.uuid != SETTINGS || settingsState != SettingsState.WRITING) {
+                if (characteristic.uuid == ALERTS) {
+                    // A failed ACK leaves the IDs pending. The next report fetches them again.
+                    if (syncAction == SyncAction.ACK_ALERTS) finishSync()
+                    return@withConnection
+                }
+                val naming = renameTarget != null
+                if (characteristic.uuid != (if (naming) NAME else SETTINGS) ||
+                    settingsState != SettingsState.WRITING) {
                     return@withConnection
                 }
                 if (result != BluetoothGatt.GATT_SUCCESS) {
-                    finishSettings()?.error("settings_write", "Settings write failed (code $result).", null)
+                    val field = if (naming) "Monitor name" else "Settings"
+                    finishSettings()?.error("settings_write", "$field write failed (code $result).", null)
                 } else {
                     settingsState = SettingsState.VERIFYING
                     startSettingsOperation(gatt, characteristic, null)
@@ -649,13 +822,127 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun write(
+        gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, bytes: ByteArray
+    ): Boolean {
+        val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        return if (Build.VERSION.SDK_INT >= 33) {
+            gatt.writeCharacteristic(characteristic, bytes, type) == BluetoothStatusCodes.SUCCESS
+        } else {
+            characteristic.writeType = type
+            characteristic.value = bytes
+            gatt.writeCharacteristic(characteristic)
+        }
+    }
+
+    private fun showReport(reading: ByteArray) {
+        lastReport = reading
+        lastReportAt = SystemClock.elapsedRealtime()
+        emit("report", "value" to reading)
+        // Refresh the shared name before delivering any warnings for this report.
+        nameDue = nameCharacteristic != null
+        alertsDue = alerts != null
+        drainSync()
+    }
+
+    /** A report notification is also a hint to read this phone's pending alerts. */
+    private fun requestAlerts() {
+        if (alerts == null || lastReport == null) return
+        alertsDue = true
+        drainSync()
+    }
+
+    private fun drainSync() {
+        if (syncAction != SyncAction.IDLE ||
+            (settingsState != SettingsState.READY && settingsState != SettingsState.TIMED_OUT)) return
+        val gatt = connection ?: return
+        while (nameDue || alertsDue) {
+            val naming = nameDue
+            val characteristic = if (naming) nameCharacteristic else alerts
+            if (naming) nameDue = false else alertsDue = false
+            val started = try {
+                characteristic != null && gatt.readCharacteristic(characteristic)
+            } catch (_: SecurityException) {
+                false
+            }
+            if (started) {
+                syncAction = if (naming) SyncAction.READ_NAME else SyncAction.READ_ALERTS
+                handler.postDelayed(syncTimeout, 10000)
+                return
+            }
+            if (naming && !nameReadable) emit("nameSupport", "enabled" to false)
+        }
+    }
+
+    private fun receiveName(gatt: BluetoothGatt, bytes: ByteArray?, result: Int) {
+        val sync = syncAction == SyncAction.READ_NAME
+        val requested = renameTarget
+        if (!sync && (requested == null || settingsState != SettingsState.VERIFYING)) return
+        val actual = if (result == BluetoothGatt.GATT_SUCCESS) MonitorNamePacket.decode(bytes) else null
+        if (actual != null) {
+            rememberName(gatt.device, actual)
+            if (!nameReadable) {
+                nameReadable = true
+                emit("nameSupport", "enabled" to true)
+            }
+        } else if (!nameReadable) {
+            emit("nameSupport", "enabled" to false)
+        }
+        if (sync) {
+            finishSync()
+        } else {
+            val reply = finishSettings() ?: return
+            if (requested == actual) reply.success(null)
+            else reply.error("name_readback", "Could not verify the saved name. Check the monitor and retry.", null)
+        }
+    }
+
+    private fun receiveAlerts(gatt: BluetoothGatt, bytes: ByteArray?, result: Int) {
+        val packet = AlertPacket.decode(bytes)
+        val characteristic = alerts
+        if (result != BluetoothGatt.GATT_SUCCESS || packet == null || characteristic == null) {
+            finishSync()
+            return
+        }
+        val address = gatt.device.address
+        val ack = inbox?.receive(packet) { warning, id, active, missed ->
+            val notified = MonitoringService.postWarning(
+                context, address, nickname(address) ?: monitorName(address), warning, active, missed
+            )
+            if (!notified && (!visible || sink == null)) return@receive false
+            emit("alert", "kind" to warning.kind, "address" to address, "id" to id,
+                "active" to active, "missed" to missed)
+            true
+        }
+        // withConnection handles permission revocation by closing this session. A refused
+        // write is harmless here: the next report reads and acknowledges the same IDs.
+        val started = try {
+            ack != null && write(gatt, characteristic, ack)
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+        if (started) syncAction = SyncAction.ACK_ALERTS else finishSync()
+    }
+
+    private fun finishSync() {
+        handler.removeCallbacks(syncTimeout)
+        syncAction = SyncAction.IDLE
+        val settings = deferredSettings
+        deferredSettings = null
+        if (settings != null) settings() else drainSync()
+    }
+
     /**
      * Serializes settings with connection setup and any pending write or readback.
      *
      * @param reply Flutter result to complete with the saved settings or a connection error
      * @param bytes versioned settings packet to write, null for a read
+     * @param rename expected name for a write to the optional shared name characteristic
      */
-    private fun requestSettings(reply: MethodChannel.Result, bytes: ByteArray?) {
+    private fun requestSettings(reply: MethodChannel.Result, bytes: ByteArray?, rename: String? = null) {
         // Client that must finish both operations of a write and its readback.
         val gatt = connection
         if (gatt == null || settingsState == SettingsState.NOT_READY) {
@@ -668,16 +955,23 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
             return reply.error("settings_busy", "Another settings request is in progress.", null)
         }
         // Optional settings endpoint, absent on firmware that only publishes reports.
-        val characteristic = gatt.getService(SERVICE)?.getCharacteristic(SETTINGS)
-            ?: return reply.error(
+        val characteristic = if (rename != null) {
+            nameCharacteristic?.takeIf { nameReadable } ?: return reply.error(
+                "name_unsupported", "Reconnect to a monitor that supports shared names.", null
+            )
+        } else {
+            gatt.getService(SERVICE)?.getCharacteristic(SETTINGS) ?: return reply.error(
                 "settings_unsupported",
                 "Battery settings are unavailable. Check that the Feather firmware supports settings. " +
                     "If you just updated it, forget this monitor in Bluetooth settings and pair it again.", null
             )
+        }
+        renameTarget = rename
         settingsReply = reply
         settingsState = if (bytes == null) SettingsState.READING else SettingsState.WRITING
         handler.postDelayed(settingsTimeout, 15000)
-        startSettingsOperation(gatt, characteristic, bytes)
+        if (syncAction == SyncAction.IDLE) startSettingsOperation(gatt, characteristic, bytes)
+        else deferredSettings = { startSettingsOperation(gatt, characteristic, bytes) }
     }
 
     /**
@@ -687,23 +981,13 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
      * @param characteristic settings endpoint on that client
      * @param bytes outgoing packet, null for an initial or confirmation read
      */
-    @Suppress("DEPRECATION")
     private fun startSettingsOperation(
         gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, bytes: ByteArray?
     ) {
         // True once Android has accepted the operation and a GATT callback is expected.
         val started = try {
-            if (bytes == null) {
-                gatt.readCharacteristic(characteristic)
-            } else if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeCharacteristic(
-                    characteristic, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                ) == BluetoothStatusCodes.SUCCESS
-            } else {
-                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                characteristic.value = bytes
-                gatt.writeCharacteristic(characteristic)
-            }
+            if (bytes == null) gatt.readCharacteristic(characteristic)
+            else write(gatt, characteristic, bytes)
         } catch (_: SecurityException) {
             // Permission was lost before Android accepted the operation.
             finishSettings()?.error("permission", "Bluetooth permission is required for settings.", null)
@@ -717,7 +1001,9 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         }
         if (!started) {
             // A failed confirmation read may follow a successful save on the Feather.
-            val message = when (settingsState) {
+            val message = if (renameTarget != null) {
+                "Could not update the monitor name. Reconnect to check the saved name."
+            } else when (settingsState) {
                 SettingsState.VERIFYING -> "Could not confirm the saved settings. Read them again."
                 SettingsState.WRITING -> "Could not start the settings write."
                 else -> "Could not start the settings read."
@@ -730,6 +1016,9 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
     private fun finishSettings(next: SettingsState = SettingsState.READY): MethodChannel.Result? {
         handler.removeCallbacks(settingsTimeout)
         settingsState = next
+        renameTarget = null
+        deferredSettings = null
+        if (next != SettingsState.NOT_READY) drainSync()
         // Pending Flutter result, null if the request has already completed.
         val reply = settingsReply
         settingsReply = null
@@ -750,6 +1039,14 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         // Snapshot the settings or report bytes before Android can reuse the characteristic.
         val reading = value?.copyOf()
         withConnection(gatt) {
+            if (characteristic.uuid == ALERTS) {
+                if (syncAction == SyncAction.READ_ALERTS) receiveAlerts(gatt, reading, result)
+                return@withConnection
+            }
+            if (characteristic.uuid == NAME) {
+                receiveName(gatt, reading, result)
+                return@withConnection
+            }
             if (characteristic.uuid == SETTINGS) {
                 // Distinguish a confirmation read from opening the settings form.
                 val verifying = settingsState == SettingsState.VERIFYING
@@ -771,9 +1068,14 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
             } else {
                 handler.removeCallbacks(connectionTimeout)
                 if (settingsState == SettingsState.NOT_READY) settingsState = SettingsState.READY
-                status("connected")
-                emit("report", "value" to reading)
+                emit("status", "value" to "connected", "address" to gatt.device.address)
+                if (nameCharacteristic == null) {
+                    rememberName(gatt.device, "")
+                    emit("nameSupport", "enabled" to false)
+                }
+                showReport(reading)
                 refreshPaired(gatt.device)
+                requestNotifications()
             }
         }
     }
@@ -789,7 +1091,7 @@ internal class BattMonBluetooth(private val activity: Activity, messenger: Binar
         // Stable report bytes for the main thread, null if no value accompanied the notification.
         val reading = value?.copyOf()
         withConnection(gatt) {
-            if (characteristic.uuid == REPORT && reading != null) emit("report", "value" to reading)
+            if (characteristic.uuid == REPORT && reading != null && lastReport != null) showReport(reading)
         }
     }
 

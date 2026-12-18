@@ -5,6 +5,16 @@ import 'dart:typed_data';
 /// and charging and discharging indicate current into and out of the battery.
 enum ChargeDirection { unavailable, idle, charging, discharging }
 
+/// Enum names also identify alert types on the Android event channel.
+enum BatteryWarning {
+  lowCharge('Low battery charge'),
+  lowVoltage('Low battery voltage'),
+  highVoltage('High battery voltage');
+
+  const BatteryWarning(this.label);
+  final String label;
+}
+
 /// One BLE telemetry sample decoded into engineering units.
 class BattMonReport {
   /// Creates a sample. A null measurement means the firmware marked it unavailable.
@@ -18,9 +28,13 @@ class BattMonReport {
     required this.power,
     required this.charge,
     required this.runtime,
+    this.minutesToFull,
+    this.pollSeconds = 30,
     required this.direction,
     required this.unmeasuredGap,
     required this.reserveReached,
+    this.voltageAlert,
+    this.lowChargeWarning = false,
   });
 
   /// Battery terminal voltage in volts.
@@ -38,6 +52,14 @@ class BattMonReport {
   /// Estimated hours to the configured reserve during sustained discharge.
   final double? runtime;
 
+  /// Whole minutes to full during charging, or zero for a full battery.
+  final int? minutesToFull;
+
+  /// Normal reporting cadence. Older transmitters always poll every 30 s.
+  final int pollSeconds;
+
+  Duration get staleAfter => Duration(seconds: pollSeconds + 45);
+
   /// Direction classified by the firmware, including idle and unavailable states.
   final ChargeDirection direction;
 
@@ -46,6 +68,9 @@ class BattMonReport {
 
   /// Whether a valid charge estimate is at or below the configured reserve.
   final bool reserveReached;
+  final BatteryWarning? voltageAlert;
+  String? get voltageWarning => voltageAlert?.label;
+  final bool lowChargeWarning;
 
   /// Decodes an 18-byte version 1 report from the GATT readings characteristic.
   ///
@@ -63,17 +88,47 @@ class BattMonReport {
     // Test the zero-based bit position in the report flags.
     bool has(int bit) => (flags & (1 << bit)) != 0;
 
+    // A tagged time with the runtime flag clear distinguishes a full battery
+    // from older firmware's unused, zero-filled field while charging.
+    final time = data.getUint32(14, Endian.little);
+    // Idle has neither discharge runtime nor time to full. Firmware can use
+    // its unused time field to tell all phones about a longer interval.
+    final idleSeconds = time & 0xffff;
+    final extendedIdle =
+        direction == ChargeDirection.idle.index &&
+        !has(4) &&
+        (time & 0xffff0000) == 0x40000000 &&
+        idleSeconds > 30 &&
+        idleSeconds <= 300;
+    final hasTimeToFull =
+        direction == ChargeDirection.charging.index &&
+        has(0) &&
+        has(1) &&
+        has(3) &&
+        !has(4) &&
+        (time & 0x80000000) != 0;
+
     return BattMonReport(
+      pollSeconds: extendedIdle ? idleSeconds : 30,
       voltage: has(0) ? data.getUint16(4, Endian.little) / 1000 : null,
       current: has(1) ? data.getInt16(6, Endian.little) / 100 : null,
       power: has(2) ? data.getInt32(8, Endian.little) / 1000 : null,
       charge: has(3) ? data.getUint16(12, Endian.little) / 100 : null,
-      runtime: has(4) ? data.getUint32(14, Endian.little) / 100 : null,
+      runtime: direction == ChargeDirection.discharging.index && has(4)
+          ? time / 100
+          : null,
+      minutesToFull: hasTimeToFull ? time & 0x7fffffff : null,
       direction: direction < ChargeDirection.values.length
           ? ChargeDirection.values[direction]
           : ChargeDirection.unavailable,
       unmeasuredGap: has(5),
       reserveReached: has(6),
+      lowChargeWarning: has(7),
+      voltageAlert: switch (bytes[3]) {
+        1 => BatteryWarning.lowVoltage,
+        2 => BatteryWarning.highVoltage,
+        _ => null,
+      },
     );
   }
 }

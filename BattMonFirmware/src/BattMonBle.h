@@ -23,8 +23,12 @@ struct Report {
     float power;          ///< Net power in watts, positive when charging.
     double chargePercent; ///< Estimated state of charge from 0 to 100.
     double runtimeHours;  ///< Estimated hours of discharge remaining to the reserve.
+    double hoursToFull;   ///< Estimated charging hours remaining at the recent net rate.
     bool unmeasuredGap;   ///< Charge tracking contains an unmeasured interval.
     bool reserveReached;  ///< The estimate is at or below the configured reserve.
+    bool lowChargeWarning;  ///< Charge warning remains active until recovery.
+    uint8_t voltageWarning;  ///< Clear, low or high.
+    uint16_t pollSeconds;     ///< Regular polling interval following this report.
 };
 
 /**
@@ -33,7 +37,7 @@ struct Report {
  * Call once before publishing or servicing reports. Advertising starts after
  * GATT registration and the first successful report update.
  */
-void begin();
+void begin(const BatteryEstimate& estimate);
 
 /**
  * @brief Service queued report updates and connection timeouts.
@@ -43,10 +47,10 @@ void begin();
  */
 void update();
 
-/// Respond to a protected settings request on the measurement loop.
+/// Respond to protected settings, name and alert requests on the measurement loop.
 /// @param[in,out] estimate Battery estimator that supplies reads and validates and saves writes.
 /// @return True when an accepted settings write needs a fresh report.
-bool processSettings(BatteryEstimate& estimate);
+bool processRequests(BatteryEstimate& estimate);
 
 /**
  * @brief Queue the latest report for the read characteristic and notifications.
@@ -68,8 +72,11 @@ void stopPairing();
 /** @return Whole seconds remaining in the enrollment window, rounded up, or zero when closed. */
 uint32_t pairingSeconds();
 
-/** @return The advertised device name. The pointer remains valid for the lifetime of the firmware. */
+/** @return The factory identifier. The pointer remains valid for the lifetime of the firmware. */
 const char* identifier();
+
+/// Custom name when the built-in TFT font can display it. Empty otherwise.
+const char* displayName();
 
 /** @return The active enrollment code or noPasskey. Display only while the window is open. */
 uint32_t passkey();

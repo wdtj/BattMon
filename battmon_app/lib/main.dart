@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
@@ -49,14 +50,13 @@ class _MonitorScreenState extends State<MonitorScreen>
   /// Shared event channel for discovery, connection, report, and error events.
   static const _events = EventChannel('battmon/bluetooth/events');
 
-  /// Time after the last valid report before connected readings are marked stale.
-  static const _staleAfter = Duration(seconds: 75);
-
   /// Most recent scan results keyed by Bluetooth address.
   final _devices = <String, String>{};
 
-  /// Android bonds keyed by address, each with its display name.
+  /// Factory identifiers and cached shared names keyed by Bluetooth address.
   Map<String, String> _paired = {};
+  Map<String, String> _nicknames = {};
+  bool? _nameSupported;
 
   /// Allows one automatic reconnect when the first Android bond list arrives.
   bool _launchPending = defaultTargetPlatform == TargetPlatform.android;
@@ -72,6 +72,15 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   /// Last decoded sample, kept after disconnect so it can be marked stale.
   BattMonReport? _report;
+
+  /// Reports refresh the active set. Alert reads can arrive just after a report.
+  final _activeWarnings = <BatteryWarning>{};
+
+  /// Keep at most one receipt per monitor and kind. Remember dismissed IDs
+  /// through reconnects so a repeated delivery cannot restore a dismissed item.
+  final _receipts = <(String, BatteryWarning), ({int id, bool missed})>{};
+  bool? _alertSupport;
+  bool? _notificationsEnabled;
 
   /// Connection or scan phase from the native Bluetooth bridge.
   String _status = 'idle';
@@ -135,7 +144,13 @@ class _MonitorScreenState extends State<MonitorScreen>
         _launchPending = false;
         setState(() {
           _paired = devices;
-          if (launch && last != null && devices.containsKey(last)) {
+          _nicknames = Map<String, String>.from(
+            event['nicknames'] as Map? ?? {},
+          );
+          if (launch &&
+              _status == 'idle' &&
+              last != null &&
+              devices.containsKey(last)) {
             _selectedAddress = last;
           }
         });
@@ -151,7 +166,16 @@ class _MonitorScreenState extends State<MonitorScreen>
       case 'status':
         setState(() {
           _status = event['value'] as String;
-          if (_status == 'connected') _showSettings = false;
+          if (_status == 'connected') {
+            // An Android background connection can outlive this Flutter view.
+            if (event['address'] case final String address) {
+              if (_selectedAddress != address) _selectMonitor(address);
+            }
+            _showSettings = false;
+          } else if (_status == 'idle') {
+            _alertSupport = null;
+            _nameSupported = null;
+          }
         });
         // Capture the active form route before a disconnect can close it.
         final route = _settingsRoute;
@@ -176,17 +200,72 @@ class _MonitorScreenState extends State<MonitorScreen>
           setState(() => _error = 'BattMon sent an unsupported reading.');
           return;
         }
+        // Replaying a background sample must not restart its freshness timer.
+        final age = event['ageMs'];
+        final elapsed = Duration(milliseconds: age is int && age > 0 ? age : 0);
         _expiry?.cancel();
         setState(() {
           _report = reading;
-          _stale = false;
+          _activeWarnings.clear();
+          if (reading.lowChargeWarning) {
+            _activeWarnings.add(BatteryWarning.lowCharge);
+          }
+          if (reading.voltageAlert case final voltage?) {
+            _activeWarnings.add(voltage);
+          }
+          _stale = elapsed >= reading.staleAfter;
           _error = null;
         });
-        _expiry = Timer(_staleAfter, () {
-          if (mounted) setState(() => _stale = true);
-        });
+        if (!_stale) {
+          _expiry = Timer(reading.staleAfter - elapsed, () {
+            if (mounted) setState(() => _stale = true);
+          });
+        }
+      case 'alert':
+        _receiveAlert(event);
+      case 'notifications':
+        setState(() => _notificationsEnabled = event['enabled'] as bool);
+      case 'alertSupport':
+        setState(() => _alertSupport = event['enabled'] as bool);
+      case 'nameSupport':
+        setState(() => _nameSupported = event['enabled'] == true);
       case 'error':
         setState(() => _error = event['value'] as String);
+    }
+  }
+
+  void _receiveAlert(Map event) {
+    final address = _selectedAddress;
+    final kind = BatteryWarning.values.asNameMap()[event['kind']];
+    final id = event['id'];
+    if (_status != 'connected' ||
+        address == null ||
+        address != event['address'] ||
+        kind == null ||
+        id is! int ||
+        id <= 0 ||
+        event['active'] is! bool ||
+        event['missed'] is! bool) {
+      return;
+    }
+    final key = (address, kind);
+    if (_receipts[key]?.id == id) return;
+    final active = event['active'] as bool;
+    setState(() {
+      _receipts[key] = (id: id, missed: event['missed'] == true || !active);
+      if (active) {
+        _activeWarnings.add(kind);
+      } else {
+        _activeWarnings.remove(kind);
+      }
+    });
+    // The settings form can cover the dashboard even with the app in front.
+    if (_showSettings || _settingsRoute != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(active ? kind.label : '${kind.label} · Cleared'),
+        ),
+      );
     }
   }
 
@@ -225,13 +304,21 @@ class _MonitorScreenState extends State<MonitorScreen>
   /// Clears the prior sample so it cannot be mistaken for the new device's data.
   void _connect(String address) {
     _launchPending = false;
-    _expiry?.cancel();
     setState(() {
-      _selectedAddress = address;
-      _report = null;
+      _selectMonitor(address);
+      _nameSupported = null;
       _error = null;
     });
     _invoke('connect', {'address': address});
+  }
+
+  void _selectMonitor(String address) {
+    _expiry?.cancel();
+    _selectedAddress = address;
+    _report = null;
+    _activeWarnings.clear();
+    _alertSupport = null;
+    _stale = false;
   }
 
   Future<void> _openBatterySettings() async {
@@ -252,6 +339,15 @@ class _MonitorScreenState extends State<MonitorScreen>
     }
   }
 
+  String _timeToFull(int? minutes) {
+    if (minutes == null) return '—';
+    if (minutes == 0) return 'Full';
+    return [
+      if (minutes >= 60) '${minutes ~/ 60} h',
+      if (minutes % 60 != 0) '${minutes % 60} min',
+    ].join(' ');
+  }
+
   /// Formats [value] with [unit] and [places] decimal places.
   ///
   /// With [signed] enabled, positive values receive a leading plus sign.
@@ -266,6 +362,58 @@ class _MonitorScreenState extends State<MonitorScreen>
     // Positive signed readings get an explicit plus, even within the idle range.
     final sign = signed && value > 0 ? '+' : '';
     return '$sign${value.toStringAsFixed(places)} $unit';
+  }
+
+  /// Keep the factory identifier visible even when two monitors share a name.
+  Widget _monitorLabel(String address, TextStyle? style) {
+    final factory = _paired[address] ?? _devices[address] ?? 'Battery monitor';
+    final name = _nicknames[address];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(name ?? factory, style: style),
+        if (name != null)
+          Text(factory, style: Theme.of(context).textTheme.bodyMedium),
+      ],
+    );
+  }
+
+  void _renameMonitor(String address) {
+    final factory = _paired[address];
+    if (factory == null || _nameSupported != true || _status != 'connected') {
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      builder: (_) => _RenameMonitorDialog(
+        factory: factory,
+        name: _nicknames[address] ?? '',
+        save: (name) async {
+          if (!mounted ||
+              _selectedAddress != address ||
+              _status != 'connected' ||
+              _nameSupported != true ||
+              !_paired.containsKey(address)) {
+            throw PlatformException(
+              code: 'disconnected',
+              message: 'Reconnect to $factory to rename it.',
+            );
+          }
+          await _methods.invokeMethod<void>('renameMonitor', {
+            'address': address,
+            'name': name,
+          });
+          if (!mounted || !_paired.containsKey(address)) return;
+          setState(() {
+            if (name.isEmpty) {
+              _nicknames.remove(address);
+            } else {
+              _nicknames[address] = name;
+            }
+          });
+        },
+      ),
+    );
   }
 
   /// Used on first launch and in Settings once Android has a saved bond.
@@ -287,11 +435,11 @@ class _MonitorScreenState extends State<MonitorScreen>
     final linking = _status == 'connecting' || _status == 'pairing';
     // Disable repeat scan requests while discovery is running.
     final scanning = _status == 'scanning';
-    // Prefer the selected name, falling back to a single saved monitor.
-    final name =
-        _paired[_selectedAddress] ??
-        _devices[_selectedAddress] ??
-        (_paired.length == 1 ? _paired.values.single : null);
+    final address = connected || linking
+        ? _selectedAddress
+        : _paired.length == 1
+        ? _paired.keys.single
+        : null;
     // User-facing message for the current Bluetooth phase.
     final statusText = switch (_status) {
       'connected' => 'Connected',
@@ -301,9 +449,31 @@ class _MonitorScreenState extends State<MonitorScreen>
       _ => 'Disconnected',
     };
     return [
-      Text(name ?? 'Battery monitor', style: text.headlineMedium),
+      if (address != null)
+        Row(
+          children: [
+            Expanded(child: _monitorLabel(address, text.headlineMedium)),
+            if (connected &&
+                _nameSupported == true &&
+                _paired.containsKey(address))
+              IconButton(
+                tooltip: 'Rename monitor',
+                icon: const Icon(Icons.edit_outlined),
+                onPressed: () => _renameMonitor(address),
+              ),
+          ],
+        )
+      else
+        Text(
+          _paired.length > 1 ? 'Paired monitors' : 'Battery monitor',
+          style: text.headlineMedium,
+        ),
       const SizedBox(height: 4),
       Text(statusText, style: text.titleLarge),
+      if (connected && _nameSupported == false)
+        const Text(
+          'Shared names unavailable. If you updated the Feather, reconnect or pair again.',
+        ),
       if (_error != null) ...[
         const SizedBox(height: 8),
         Text(
@@ -323,15 +493,28 @@ class _MonitorScreenState extends State<MonitorScreen>
         )
       else ...[
         // Each bonded device provides the address and button label.
-        for (final device in _paired.entries)
+        for (final device in _paired.entries) ...[
           FilledButton.icon(
             style: buttonStyle,
             onPressed: () => _connect(device.key),
             icon: const Icon(Icons.bluetooth_connected),
-            label: Text(
-              _paired.length == 1 ? 'Connect' : 'Connect to ${device.value}',
-            ),
+            label: _paired.length == 1
+                ? const Text('Connect')
+                : Column(
+                    children: [
+                      Text(
+                        'Connect to ${_nicknames[device.key] ?? device.value}',
+                      ),
+                      if (_nicknames.containsKey(device.key))
+                        Text(
+                          device.value,
+                          style: const TextStyle(fontSize: 14),
+                        ),
+                    ],
+                  ),
           ),
+          if (_paired.length > 1) const SizedBox(height: 8),
+        ],
         if (_paired.isNotEmpty) ...[
           const SizedBox(height: 24),
           Text('Pair another monitor', style: text.titleLarge),
@@ -364,6 +547,74 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   void _closeSettings() => setState(() => _showSettings = false);
 
+  /// Show live warnings separately from dismissed or recovered events.
+  List<Widget> _warningRows(BuildContext context, bool stale) {
+    final theme = Theme.of(context);
+    final address = _selectedAddress;
+    final missed = <BatteryWarning>[
+      if (address != null)
+        for (final kind in BatteryWarning.values)
+          if (_receipts[(address, kind)]?.missed == true) kind,
+    ];
+    final cleared = missed
+        .where((kind) => !_activeWarnings.contains(kind))
+        .toList();
+    return [
+      for (final warning in _activeWarnings) ...[
+        Semantics(
+          liveRegion: true,
+          child: Text(
+            warning.label,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontSize: 18,
+              color: theme.colorScheme.error,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+        if (missed.contains(warning))
+          Text(
+            stale
+                ? 'Missed alert · Last known state'
+                : 'Missed alert · Still active',
+          ),
+      ],
+      if (cleared.isNotEmpty && address != null)
+        Card(
+          color: theme.colorScheme.surfaceContainerHigh,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Missed alerts', style: theme.textTheme.titleMedium),
+                for (final kind in cleared)
+                  Text(
+                    '${kind.label} · Cleared',
+                    style: theme.textTheme.bodyLarge,
+                  ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () => setState(() {
+                      for (final kind in cleared) {
+                        final key = (address, kind);
+                        _receipts[key] = (
+                          id: _receipts[key]!.id,
+                          missed: false,
+                        );
+                      }
+                    }),
+                    child: const Text('Dismiss'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+    ];
+  }
+
   /// Build the settings menu in [context] alongside the connection controls.
   Widget _settingsMenu(BuildContext context) {
     // Battery settings require a live link to read and write the module.
@@ -393,12 +644,34 @@ class _MonitorScreenState extends State<MonitorScreen>
                 ),
                 subtitle: Text(
                   connected
-                      ? 'Profile, capacity, starting charge and reserve'
+                      ? 'Profile, charge, reserve and warning limits'
                       : 'Connect to edit battery settings.',
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: connected ? _openBatterySettings : null,
               ),
+              if (_notificationsEnabled != null)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    _notificationsEnabled!
+                        ? Icons.notifications_active_outlined
+                        : Icons.notifications_off_outlined,
+                  ),
+                  title: const Text(
+                    'Alert notifications',
+                    style: TextStyle(fontSize: 20),
+                  ),
+                  subtitle: Text(
+                    connected && _alertSupport == false
+                        ? 'This monitor does not support missed alerts.'
+                        : _notificationsEnabled!
+                        ? 'Allowed in Android settings'
+                        : 'Off in Android settings',
+                  ),
+                  trailing: const Icon(Icons.open_in_new),
+                  onTap: () => _invoke('notificationSettings'),
+                ),
               const Divider(height: 40),
               ..._connectionControls(context),
             ],
@@ -446,6 +719,10 @@ class _MonitorScreenState extends State<MonitorScreen>
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
+            if (_selectedAddress case final String address when paired) ...[
+              _monitorLabel(address, text.titleLarge),
+              const SizedBox(height: 12),
+            ],
             if (_launchPending && _status == 'idle' && _error == null)
               const Center(child: CircularProgressIndicator())
             else if (!paired)
@@ -467,7 +744,22 @@ class _MonitorScreenState extends State<MonitorScreen>
             if (connected || reading != null) ...[
               if (!connected) const SizedBox(height: 16),
               if (reading != null && (!connected || _stale))
-                Text('Readings are stale.', style: messageStyle),
+                Text('Readings are stale.', style: messageStyle)
+              else if (reading != null && reading.pollSeconds > 30)
+                Text(
+                  'Idle polling every ${reading.pollSeconds} seconds.',
+                  style: messageStyle,
+                ),
+              if (reading != null)
+                ..._warningRows(context, !connected || _stale),
+              if (connected &&
+                  _alertSupport == true &&
+                  _notificationsEnabled == false)
+                TextButton.icon(
+                  onPressed: () => _invoke('notificationSettings'),
+                  icon: const Icon(Icons.notifications_off_outlined),
+                  label: const Text('Notifications off · Open settings'),
+                ),
               if (reading?.unmeasuredGap == true)
                 Text(
                   'Charge estimate has an unmeasured gap.',
@@ -495,13 +787,21 @@ class _MonitorScreenState extends State<MonitorScreen>
                       reading?.charge == null
                           ? 'Pending'
                           : _value(reading?.charge, '%', places: 1),
+                      chargePercent: reading?.charge,
+                      lowCharge: reading?.lowChargeWarning ?? false,
                     ),
-                    _ReadingRow(
-                      'Estimated runtime',
-                      reading?.reserveReached == true
-                          ? 'Reserve reached'
-                          : _value(reading?.runtime, 'h'),
-                    ),
+                    if (reading?.direction == ChargeDirection.charging)
+                      _ReadingRow(
+                        'Estimated time to full',
+                        _timeToFull(reading?.minutesToFull),
+                      )
+                    else
+                      _ReadingRow(
+                        'Estimated runtime',
+                        reading?.reserveReached == true
+                            ? 'Reserve reached'
+                            : _value(reading?.runtime, 'h'),
+                      ),
                   ],
                 ),
               ),
@@ -513,10 +813,130 @@ class _MonitorScreenState extends State<MonitorScreen>
   }
 }
 
+class _RenameMonitorDialog extends StatefulWidget {
+  const _RenameMonitorDialog({
+    required this.factory,
+    required this.name,
+    required this.save,
+  });
+
+  final String factory;
+  final String name;
+  final Future<void> Function(String name) save;
+
+  @override
+  State<_RenameMonitorDialog> createState() => _RenameMonitorDialogState();
+}
+
+class _RenameMonitorDialogState extends State<_RenameMonitorDialog> {
+  late String _value = widget.name;
+  String? _error;
+  bool _saving = false;
+
+  Future<void> _submit({bool reset = false}) async {
+    if (_saving) return;
+    final name = reset ? '' : _value.trim();
+    if (!reset) {
+      if (RegExp(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]').hasMatch(_value)) {
+        setState(() => _error = 'Use one line without control characters.');
+        return;
+      }
+      if (name.isEmpty || utf8.encode(name).length > 24) {
+        setState(() => _error = 'Enter a name of 1 to 24 UTF-8 bytes.');
+        return;
+      }
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.save(name);
+      if (mounted) Navigator.pop(context);
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = error.message ?? 'Could not save the name.';
+        });
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = 'Renaming is unavailable.';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        scrollable: true,
+        title: const Text('Rename monitor'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'The Feather saves this name for all paired phones. Its Bluetooth identifier stays ${widget.factory}.',
+            ),
+            const SizedBox(height: 16),
+            TextFormField(
+              autofocus: true,
+              enabled: !_saving,
+              initialValue: widget.name,
+              maxLines: 2,
+              minLines: 1,
+              keyboardType: TextInputType.text,
+              textInputAction: TextInputAction.done,
+              onChanged: (value) => setState(() {
+                _value = value;
+                _error = null;
+              }),
+              onFieldSubmitted: (_) => _submit(),
+              decoration: InputDecoration(
+                labelText: 'Monitor name',
+                counterText: '${utf8.encode(_value.trim()).length}/24 bytes',
+                errorText: _error,
+                errorMaxLines: 5,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          if (widget.name.isNotEmpty)
+            TextButton(
+              onPressed: _saving ? null : () => _submit(reset: true),
+              child: const Text('Reset'),
+            ),
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: _saving ? null : () => _submit(),
+            child: Text(_saving ? 'Saving…' : 'Save'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Keeps the full value readable when larger system fonts need a second line.
 class _ReadingRow extends StatelessWidget {
   /// Pair a measurement [label] with its formatted [value].
-  const _ReadingRow(this.label, this.value);
+  const _ReadingRow(
+    this.label,
+    this.value, {
+    this.chargePercent,
+    this.lowCharge = false,
+  });
 
   /// Name of the measurement shown on this row.
   final String label;
@@ -524,9 +944,18 @@ class _ReadingRow extends StatelessWidget {
   /// Formatted reading with units, or a status when unavailable.
   final String value;
 
+  /// Only a known charge percentage gets a background track.
+  final double? chargePercent;
+  final bool lowCharge;
+
   /// Lay out both texts within the available width at [context].
   @override
   Widget build(BuildContext context) {
+    final reading = Text(
+      value,
+      style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w600),
+    );
+    final colors = Theme.of(context).colorScheme;
     return MergeSemantics(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -536,10 +965,37 @@ class _ReadingRow extends StatelessWidget {
           spacing: 10,
           children: [
             Text(label, style: const TextStyle(fontSize: 20)),
-            Text(
-              value,
-              style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w600),
-            ),
+            if (chargePercent case final percent?)
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: ColoredBox(
+                  color: colors.onSurface.withValues(alpha: 0.06),
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: FractionallySizedBox(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: (percent / 100).clamp(0.0, 1.0),
+                          child: ColoredBox(
+                            key: const Key('chargeFill'),
+                            color: (lowCharge ? colors.error : colors.primary)
+                                .withValues(alpha: 0.30),
+                          ),
+                        ),
+                      ),
+                      // Keep the track width stable as the number of digits changes.
+                      Container(
+                        width: MediaQuery.textScalerOf(context).scale(26) * 4.5,
+                        alignment: Alignment.center,
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: reading,
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              reading,
           ],
         ),
       ),

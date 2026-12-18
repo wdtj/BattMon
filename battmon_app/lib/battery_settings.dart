@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+part 'battery_presets.dart';
+
 /// Display names in the order used for firmware profile IDs.
 const _profiles = ['Flooded', 'AGM', 'LiFePO4'];
 
@@ -19,6 +21,28 @@ typedef _Criteria = ({int voltageMv, int tailMa, int seconds});
 /// Version 2 encodes disabled detection with all three thresholds set to zero.
 const _off = (voltageMv: 0, tailMa: 0, seconds: 0);
 
+typedef _ChargeLimits = ({int low, int margin});
+
+typedef _Timing = ({int maxPollSeconds, int displaySeconds});
+
+bool _validTiming(_Timing t) =>
+    t.maxPollSeconds >= 30 &&
+    t.maxPollSeconds <= 300 &&
+    t.displaySeconds >= 5 &&
+    t.displaySeconds <= 3600;
+
+bool _validChargeLimits(_ChargeLimits c) =>
+    c.low >= 0 && c.margin > 0 && c.low + c.margin < 10000;
+
+typedef _Alerts = ({int low, int high, int margin, int seconds});
+
+bool _validAlerts(_Alerts a) =>
+    a.low > 0 &&
+    a.high <= 18000 &&
+    a.margin > 0 &&
+    a.seconds > 0 &&
+    a.low + 2 * a.margin < a.high;
+
 /// The wire format uses integer mAh and hundredths of a percent.
 class _Settings {
   /// Keep [profile], [capacity], [reserve], [charge], and [criteria] in the
@@ -29,6 +53,9 @@ class _Settings {
     this.reserve,
     this.charge,
     this.criteria,
+    this.alerts,
+    this.chargeLimits,
+    this.timing,
   );
 
   /// Firmware battery profile index, or [_unconfigured] on first use.
@@ -46,18 +73,24 @@ class _Settings {
   /// Full-charge detection limits for the selected battery.
   /// Version 1 lacks this field. Version 2 uses three zeros when disabled.
   final _Criteria? criteria;
+  final _Alerts? alerts;
+  final _ChargeLimits? chargeLimits;
+  final _Timing? timing;
+
+  static const _lengths = [0, 10, 18, 26, 30, 34];
 
   /// Validate [bytes] read from the settings characteristic.
-  static _Settings? decode(Uint8List? bytes) {
-    if (bytes == null) return null;
-    // A ten-byte version 1 frame has no detection thresholds.
-    final legacy = bytes.length == 10 && bytes[0] == 1;
-    if (!legacy && (bytes.length != 18 || bytes[0] != 2)) return null;
+  static _Settings? decode(Uint8List? bytes, {bool preset = false}) {
+    if (bytes == null || bytes.isEmpty) return null;
+    final version = bytes.first;
+    if (version >= _lengths.length || bytes.length != _lengths[version]) {
+      return null;
+    }
     // View the little-endian fields directly in the received packet.
     final data = ByteData.sublistView(bytes);
     // Decoded detection thresholds, absent on version 1 firmware.
     _Criteria? criteria;
-    if (!legacy) {
+    if (version >= 2) {
       criteria = (
         voltageMv: data.getUint16(10, Endian.little),
         tailMa: data.getUint32(12, Endian.little),
@@ -73,6 +106,32 @@ class _Settings {
         return null;
       }
     }
+    _Alerts? alerts;
+    if (version >= 3) {
+      alerts = (
+        low: data.getUint16(18, Endian.little),
+        high: data.getUint16(20, Endian.little),
+        margin: data.getUint16(22, Endian.little),
+        seconds: data.getUint16(24, Endian.little),
+      );
+      if (!_validAlerts(alerts)) return null;
+    }
+    _ChargeLimits? chargeLimits;
+    if (version >= 4) {
+      chargeLimits = (
+        low: data.getUint16(26, Endian.little),
+        margin: data.getUint16(28, Endian.little),
+      );
+      if (!_validChargeLimits(chargeLimits)) return null;
+    }
+    _Timing? timing;
+    if (version >= 5) {
+      timing = (
+        maxPollSeconds: data.getUint16(30, Endian.little),
+        displaySeconds: data.getUint16(32, Endian.little),
+      );
+      if (!_validTiming(timing)) return null;
+    }
     // Combined values to check for a valid profile or an empty configuration.
     final settings = _Settings(
       bytes[1],
@@ -80,9 +139,13 @@ class _Settings {
       data.getUint16(6, Endian.little),
       data.getUint16(8, Endian.little),
       criteria,
+      alerts,
+      chargeLimits,
+      timing,
     );
     if (settings.profile == _unconfigured) {
-      if (settings.capacity != 0 ||
+      if (preset ||
+          settings.capacity != 0 ||
           settings.reserve != 0 ||
           settings.charge != _keepCharge) {
         return null;
@@ -90,7 +153,7 @@ class _Settings {
     } else if (settings.profile >= _profiles.length ||
         settings.capacity == 0 ||
         settings.reserve >= 10000 ||
-        settings.charge > 10000) {
+        (preset ? settings.charge != _keepCharge : settings.charge > 10000)) {
       return null;
     }
     return settings;
@@ -100,8 +163,20 @@ class _Settings {
     // The presence of limits determines which protocol version to write.
     final limits = criteria;
     // Little-endian buffer sized to the selected settings version.
-    final data = ByteData(limits == null ? 10 : 18)
-      ..setUint8(0, limits == null ? 1 : 2)
+    final a = alerts;
+    final c = chargeLimits;
+    final t = timing;
+    final version = t != null
+        ? 5
+        : c != null
+        ? 4
+        : a != null
+        ? 3
+        : limits != null
+        ? 2
+        : 1;
+    final data = ByteData(_lengths[version])
+      ..setUint8(0, version)
       ..setUint8(1, profile)
       ..setUint32(2, capacity, Endian.little)
       ..setUint16(6, reserve, Endian.little)
@@ -111,6 +186,23 @@ class _Settings {
         ..setUint16(10, limits.voltageMv, Endian.little)
         ..setUint32(12, limits.tailMa, Endian.little)
         ..setUint16(16, limits.seconds, Endian.little);
+    }
+    if (a != null) {
+      data
+        ..setUint16(18, a.low, Endian.little)
+        ..setUint16(20, a.high, Endian.little)
+        ..setUint16(22, a.margin, Endian.little)
+        ..setUint16(24, a.seconds, Endian.little);
+    }
+    if (c != null) {
+      data
+        ..setUint16(26, c.low, Endian.little)
+        ..setUint16(28, c.margin, Endian.little);
+    }
+    if (t != null) {
+      data
+        ..setUint16(30, t.maxPollSeconds, Endian.little)
+        ..setUint16(32, t.displaySeconds, Endian.little);
     }
     return data.buffer.asUint8List();
   }
@@ -169,7 +261,15 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
   final _tail = TextEditingController();
 
   /// Whole seconds for which the voltage and current must qualify.
+  final _low = TextEditingController();
+  final _high = TextEditingController();
+  final _lowCharge = TextEditingController();
+  final _chargeMargin = TextEditingController();
+  final _margin = TextEditingController();
+  final _persistence = TextEditingController();
   final _duration = TextEditingController();
+  final _maxPoll = TextEditingController();
+  final _displayTimeout = TextEditingController();
 
   /// Whether the form enables automatic full-charge detection.
   bool _automatic = false;
@@ -179,6 +279,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
 
   /// Selected firmware profile index, null until a profile is chosen.
   int? _profile;
+  String? _presetName;
 
   /// Latest settings read, write, or confirmation error for the user.
   String? _error;
@@ -206,6 +307,14 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     _voltage.dispose();
     _tail.dispose();
     _duration.dispose();
+    _maxPoll.dispose();
+    _displayTimeout.dispose();
+    _low.dispose();
+    _high.dispose();
+    _lowCharge.dispose();
+    _chargeMargin.dispose();
+    _margin.dispose();
+    _persistence.dispose();
     super.dispose();
   }
 
@@ -220,6 +329,10 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     final limits = _profile == saved.profile && _capacityMah == saved.capacity
         ? saved.criteria
         : null;
+    _fillCriteria(limits);
+  }
+
+  void _fillCriteria(_Criteria? limits) {
     if (limits == null || limits == _off) {
       _automatic = false;
       _voltage.clear();
@@ -270,15 +383,10 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
         setState(() => _error = 'BattMon returned invalid battery settings.');
         return;
       }
-      // Only an existing configuration can prefill the battery fields.
-      final configured = saved.profile != _unconfigured;
       setState(() {
         _saved = saved;
-        _profile = configured ? saved.profile : null;
-        _capacity.text = configured ? _decimal(saved.capacity / 1000) : '';
-        _reserve.text = configured ? _decimal(saved.reserve / 100) : '';
-        _charge.clear();
-        _resetCriteria();
+        _presetName = null;
+        _fill(saved);
       });
     } on PlatformException catch (error) {
       // The platform error distinguishes a timeout from a retryable read error.
@@ -289,6 +397,65 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     } on MissingPluginException {
       if (mounted) setState(() => _error = 'Battery settings are unavailable.');
     }
+  }
+
+  // The live _saved snapshot remains the basis for deciding whether a
+  // starting charge is required, even after loading a different preset.
+  void _fill(_Settings saved) {
+    _showErrors = false;
+    final configured = saved.profile != _unconfigured;
+
+    _profile = configured ? saved.profile : null;
+    _capacity.text = configured ? _decimal(saved.capacity / 1000) : '';
+    _reserve.text = configured ? _decimal(saved.reserve / 100) : '';
+    _charge.clear();
+    final timing = saved.timing;
+    if (timing != null) {
+      _maxPoll.text = timing.maxPollSeconds.toString();
+      _displayTimeout.text = timing.displaySeconds.toString();
+    }
+    final c = saved.chargeLimits;
+    if (c != null) {
+      _lowCharge.text = _decimal(c.low / 100);
+      _chargeMargin.text = _decimal(c.margin / 100);
+    }
+    final a = saved.alerts;
+    if (a != null) {
+      _low.text = _decimal(a.low / 1000);
+      _high.text = _decimal(a.high / 1000);
+      _margin.text = _decimal(a.margin / 1000);
+      _persistence.text = a.seconds.toString();
+    }
+    _fillCriteria(saved.criteria);
+  }
+
+  Future<void> _loadPreset() async {
+    final selected = await _choosePreset(context);
+    if (!mounted || selected == null) return;
+    final (:name, :settings) = selected;
+    final live = _saved!;
+    if (settings.encode().first > live.encode().first) {
+      _presetMessage(
+        context,
+        'Update this monitor to use all settings in this preset.',
+      );
+      return;
+    }
+    setState(() {
+      _presetName = name;
+      _fill(
+        _Settings(
+          settings.profile,
+          settings.capacity,
+          settings.reserve,
+          _keepCharge,
+          settings.criteria ?? (live.criteria == null ? null : _off),
+          settings.alerts ?? live.alerts,
+          settings.chargeLimits ?? live.chargeLimits,
+          settings.timing ?? live.timing,
+        ),
+      );
+    });
   }
 
   /// Check [error] for a timeout that requires a new Bluetooth connection.
@@ -323,7 +490,10 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           applied.profile == requested.profile &&
           applied.capacity == requested.capacity &&
           applied.reserve == requested.reserve &&
-          applied.criteria == requested.criteria) {
+          applied.criteria == requested.criteria &&
+          applied.alerts == requested.alerts &&
+          applied.chargeLimits == requested.chargeLimits &&
+          applied.timing == requested.timing) {
         Navigator.pop(context, true);
         return;
       }
@@ -401,13 +571,78 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     // Exclusive current limit in mA, zero when disabled and null if invalid.
     final tail = _automatic ? _parse(_tail.text, 3, 1, 100000) : 0;
     // Required whole seconds, zero when disabled and null if invalid.
+    final timing = saved.timing == null
+        ? null
+        : (
+            maxPollSeconds: _parse(_maxPoll.text, 0, 30, 300) ?? 0,
+            displaySeconds: _parse(_displayTimeout.text, 0, 5, 3600) ?? 0,
+          );
+    final chargeLimits = saved.chargeLimits == null
+        ? null
+        : (
+            low: _parse(_lowCharge.text, 2, 0, 9998) ?? -1,
+            margin: _parse(_chargeMargin.text, 2, 1, 9999) ?? 0,
+          );
+    final invalidChargeLimits =
+        chargeLimits != null && !_validChargeLimits(chargeLimits);
+    final alerts = saved.alerts == null
+        ? null
+        : (
+            low: _parse(_low.text, 3, 1, 18000) ?? 0,
+            high: _parse(_high.text, 3, 1, 18000) ?? 0,
+            margin: _parse(_margin.text, 3, 1, 18000) ?? 0,
+            seconds: _parse(_persistence.text, 0, 1, 65535) ?? 0,
+          );
+    final invalidAlerts = alerts != null && !_validAlerts(alerts);
     final seconds = _automatic ? _parse(_duration.text, 0, 1, 65535) : 0;
+
+    Future<void> submit({required bool preset}) async {
+      FocusScope.of(context).unfocus();
+      if ((timing != null && !_validTiming(timing)) ||
+          invalidChargeLimits ||
+          invalidAlerts ||
+          profile == null ||
+          capacity == null ||
+          reserve == null ||
+          (!preset && charge == null) ||
+          voltage == null ||
+          tail == null ||
+          seconds == null) {
+        setState(() => _showErrors = true);
+        return;
+      }
+      final settings = _Settings(
+        profile,
+        capacity,
+        reserve,
+        preset ? _keepCharge : charge!,
+        saved.criteria == null
+            ? null
+            : (voltageMv: voltage, tailMa: tail, seconds: seconds),
+        alerts,
+        chargeLimits,
+        timing,
+      );
+      if (!preset) return _save(settings);
+      final name = await _savePreset(context, settings, _presetName);
+      if (mounted && name != null) {
+        setState(() => _presetName = name);
+        _presetMessage(context, 'Saved “$name” on this phone.');
+      }
+    }
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          OutlinedButton.icon(
+            onPressed: _saving ? null : _loadPreset,
+            icon: const Icon(Icons.folder_open),
+            label: const Text('Load preset'),
+          ),
+          if (_presetName != null) Text('Editing from $_presetName'),
+          const SizedBox(height: 16),
           Text('Battery profile', style: theme.textTheme.titleLarge),
           const SizedBox(height: 8),
           Wrap(
@@ -533,30 +768,102 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                 style: theme.textTheme.bodyLarge,
               ),
           ],
+          if (alerts != null) ...[
+            const Divider(height: 32),
+            Text('Voltage alerts', style: theme.textTheme.titleLarge),
+            const Text(
+              'Choose limits for your battery. A warning clears when voltage returns inside the limit by the recovery margin.',
+            ),
+            _field(
+              _low,
+              'Low voltage',
+              'V',
+              error: alerts.low == 0 ? 'Enter 0.001 to 18 V.' : null,
+            ),
+            _field(
+              _high,
+              'High voltage',
+              'V',
+              error: alerts.high == 0 ? 'Enter 0.001 to 18 V.' : null,
+            ),
+            _field(
+              _margin,
+              'Recovery margin',
+              'V',
+              error:
+                  alerts.margin == 0 ||
+                      alerts.low + 2 * alerts.margin >= alerts.high
+                  ? 'The high limit must exceed the low limit by more than twice the positive margin.'
+                  : null,
+            ),
+            _field(
+              _persistence,
+              'Alert duration',
+              'seconds',
+              helper:
+                  'Readings must stay at or beyond the limit for this long.',
+              error: alerts.seconds == 0
+                  ? 'Enter 1 to 65535 whole seconds.'
+                  : null,
+            ),
+          ],
+          if (chargeLimits != null) ...[
+            const Divider(height: 32),
+            Text('Low charge alert', style: theme.textTheme.titleLarge),
+            const Text(
+              'The recovery margin is in percentage points (pp). These settings leave the runtime reserve unchanged.',
+            ),
+            _field(
+              _lowCharge,
+              'Low charge threshold',
+              '%',
+              error: chargeLimits.low < 0
+                  ? 'Enter 0 to 99.98%, up to 2 decimal places.'
+                  : null,
+            ),
+            _field(
+              _chargeMargin,
+              'Charge recovery margin',
+              'pp',
+              helper: invalidChargeLimits
+                  ? null
+                  : 'The warning clears above ${_decimal((chargeLimits.low + chargeLimits.margin) / 100)}% charge.',
+              error: invalidChargeLimits
+                  ? 'Use a positive margin. The threshold plus margin must be below 100%.'
+                  : null,
+            ),
+          ],
+          if (timing != null) ...[
+            const Divider(height: 32),
+            Text('Polling and display', style: theme.textTheme.titleLarge),
+            _field(
+              _maxPoll,
+              'Maximum poll interval',
+              'seconds',
+              helper: 'The minimum is 30 seconds. After steady idle, longer intervals can delay alerts and miss short events.',
+              error: timing.maxPollSeconds == 0
+                  ? 'Enter 30 to 300 whole seconds.'
+                  : null,
+            ),
+            _field(
+              _displayTimeout,
+              'Feather display timeout',
+              'seconds',
+              helper: 'The screen sleeps after this much inactivity. Bluetooth activity does not wake it.',
+              error: timing.displaySeconds == 0
+                  ? 'Enter 5 to 3600 whole seconds.'
+                  : null,
+            ),
+          ],
           const SizedBox(height: 24),
+          OutlinedButton.icon(
+            onPressed: _saving ? null : () => submit(preset: true),
+            icon: const Icon(Icons.bookmark_add_outlined),
+            label: const Text('Save as preset'),
+          ),
+          const SizedBox(height: 8),
           FilledButton(
-            onPressed: _saving
-                ? null
-                : () {
-                    FocusScope.of(context).unfocus();
-                    if (profile == null ||
-                        capacity == null ||
-                        reserve == null ||
-                        charge == null ||
-                        voltage == null ||
-                        tail == null ||
-                        seconds == null) {
-                      setState(() => _showErrors = true);
-                      return;
-                    }
-                    // Omit legacy criteria. Encode zeros when disabled.
-                    final criteria = saved.criteria == null
-                        ? null
-                        : (voltageMv: voltage, tailMa: tail, seconds: seconds);
-                    _save(
-                      _Settings(profile, capacity, reserve, charge, criteria),
-                    );
-                  },
+            onPressed: _saving ? null : () => submit(preset: false),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
               child: Text(
@@ -588,9 +895,19 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
         // The controller holds the new text, so the callback value is unused.
         onChanged: (_) => setState(() => onEdit?.call()),
         keyboardType: TextInputType.numberWithOptions(
-          decimal: controller != _duration,
+          decimal: unit != 'seconds',
         ),
-        textInputAction: controller == (_automatic ? _duration : _charge)
+        textInputAction:
+            controller ==
+                (_saved?.timing != null
+                    ? _displayTimeout
+                    : _saved?.chargeLimits != null
+                    ? _chargeMargin
+                    : _saved?.alerts != null
+                    ? _persistence
+                    : _automatic
+                    ? _duration
+                    : _charge)
             ? TextInputAction.done
             : TextInputAction.next,
         style: const TextStyle(fontSize: 24),

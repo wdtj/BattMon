@@ -37,6 +37,22 @@ Uint8List _packet({
   return bytes.buffer.asUint8List();
 }
 
+Uint8List _timingPacket(int poll, int timeout, {int charge = 8250}) {
+  final data = ByteData(34);
+  data.buffer.asUint8List().setAll(0, _packet(version: 2, charge: charge));
+  data
+    ..setUint8(0, 5)
+    ..setUint16(18, 11500, Endian.little)
+    ..setUint16(20, 15000, Endian.little)
+    ..setUint16(22, 200, Endian.little)
+    ..setUint16(24, 60, Endian.little)
+    ..setUint16(26, 2000, Endian.little)
+    ..setUint16(28, 500, Endian.little)
+    ..setUint16(30, poll, Endian.little)
+    ..setUint16(32, timeout, Endian.little);
+  return data.buffer.asUint8List();
+}
+
 /// Use [tester] to open the form with [handler] answering native method calls.
 Future<List<bool?>> _open(
   WidgetTester tester,
@@ -67,6 +83,9 @@ Finder _field(int index) => find.byType(TextField).at(index);
 Future<void> _tap(WidgetTester tester, String text) async {
   // Find the button by its visible label, even when it starts off screen.
   final button = find.text(text);
+  // Let validation text and the field's automatic scroll finish before
+  // calculating where the button will be on the resized form.
+  await tester.pumpAndSettle();
   await tester.ensureVisible(button);
   await tester.pumpAndSettle();
   await tester.tap(button);
@@ -76,6 +95,164 @@ Future<void> _tap(WidgetTester tester, String text) async {
 /// In each widget test, `tester` drives the form and `call` represents a method
 /// request to the mock Bluetooth bridge. Each `result` records route completion.
 void main() {
+  testWidgets(
+    'Presets stay on the phone, exclude charge and fill a different module for review',
+    (tester) async {
+      final entries = <String, Uint8List>{};
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('battmon/presets'),
+        (call) async {
+          if (call.method == 'list') return entries;
+          final args = call.arguments as Map;
+          if (call.method == 'save') entries[args['name']] = args['settings'];
+          if (call.method == 'delete') entries.remove(args['name']);
+          return null;
+        },
+      );
+      var writes = 0;
+      await _open(tester, (call) async {
+        if (call.method != 'readSettings') writes++;
+        return _timingPacket(120, 60);
+      });
+      await tester.enterText(_field(2), '69');
+      await _tap(tester, 'Save as preset');
+      await tester.enterText(find.byType(TextFormField), '  House bank  ');
+      await _tap(tester, 'Save preset');
+      expect(entries['House bank'], _timingPacket(120, 60, charge: 65535));
+      expect(writes, 0);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await _open(tester, (call) async {
+        if (call.method != 'readSettings') writes++;
+        return _timingPacket(30, 30);
+      });
+      await _tap(tester, 'Load preset');
+      await _tap(tester, 'House bank');
+      expect(tester.widget<TextField>(_field(2)).controller!.text, isEmpty);
+      expect(tester.widget<TextField>(_field(9)).controller!.text, '120');
+      expect(writes, 0);
+      await _tap(tester, 'Load preset');
+      await tester.tap(find.byTooltip('Delete House bank'));
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Delete');
+      expect(entries, isEmpty);
+      expect(writes, 0);
+    },
+  );
+
+  testWidgets('V5 timing limits round trip without resetting charge', (
+    tester,
+  ) async {
+    var writes = 0;
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') return _timingPacket(30, 60);
+      writes++;
+      expect(call.arguments, _timingPacket(300, 3600, charge: 65535));
+      return _timingPacket(300, 3600, charge: 8249);
+    });
+    expect(tester.widget<TextField>(_field(9)).controller!.text, '30');
+    expect(tester.widget<TextField>(_field(10)).controller!.text, '60');
+    for (final pair in [('29', '4'), ('301', '3601'), ('30.5', '5.5')]) {
+      await tester.enterText(_field(9), pair.$1);
+      await tester.enterText(_field(10), pair.$2);
+      await _tap(tester, 'Save to BattMon');
+      expect(find.text('Enter 30 to 300 whole seconds.'), findsOneWidget);
+      expect(find.text('Enter 5 to 3600 whole seconds.'), findsOneWidget);
+      expect(writes, 0);
+    }
+    await tester.enterText(_field(9), '300');
+    await tester.enterText(_field(10), '3600');
+    await _tap(tester, 'Save to BattMon');
+    expect(writes, 1);
+    expect(result, [true]);
+  });
+
+  testWidgets('Out-of-range timing from firmware blocks editing', (
+    tester,
+  ) async {
+    await _open(tester, (call) async => _timingPacket(30, 4));
+    expect(
+      find.text('BattMon returned invalid battery settings.'),
+      findsOneWidget,
+    );
+    expect(find.byType(TextField), findsNothing);
+  });
+
+  testWidgets(
+    'Charge alert edits preserve charge and reject unreachable recovery',
+    (tester) async {
+      Uint8List packet(int low, int margin, int charge) {
+        final data = ByteData(30);
+        data.buffer.asUint8List().setAll(
+          0,
+          _packet(version: 2, charge: charge),
+        );
+        data
+          ..setUint8(0, 4)
+          ..setUint16(18, 11500, Endian.little)
+          ..setUint16(20, 15000, Endian.little)
+          ..setUint16(22, 200, Endian.little)
+          ..setUint16(24, 60, Endian.little)
+          ..setUint16(26, low, Endian.little)
+          ..setUint16(28, margin, Endian.little);
+        return data.buffer.asUint8List();
+      }
+
+      var writes = 0;
+      final result = await _open(tester, (call) async {
+        if (call.method == 'readSettings') return packet(2000, 500, 8250);
+        writes++;
+        expect(call.arguments, packet(3050, 225, 65535));
+        return packet(3050, 225, 8240);
+      });
+      expect(find.text('Polling and display'), findsNothing);
+      await tester.enterText(_field(7), '95');
+      await _tap(tester, 'Save to BattMon');
+      expect(writes, 0);
+      await tester.enterText(_field(7), '30.5');
+      await tester.enterText(_field(8), '2.25');
+      await tester.pumpAndSettle();
+      expect(
+        find.text('The warning clears above 32.75% charge.'),
+        findsOneWidget,
+      );
+      await _tap(tester, 'Save to BattMon');
+      expect(writes, 1);
+      expect(result, [true]);
+    },
+  );
+
+  testWidgets('Voltage limits validate recovery and round trip in v3', (
+    tester,
+  ) async {
+    Uint8List packet(int low, int charge) {
+      final data = ByteData(26);
+      data.buffer.asUint8List().setAll(0, _packet(version: 2, charge: charge));
+      data
+        ..setUint8(0, 3)
+        ..setUint16(18, low, Endian.little)
+        ..setUint16(20, 15000, Endian.little)
+        ..setUint16(22, 200, Endian.little)
+        ..setUint16(24, 60, Endian.little);
+      return data.buffer.asUint8List();
+    }
+
+    var writes = 0;
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') return packet(11500, 8250);
+      writes++;
+      expect(call.arguments, packet(11900, 65535));
+      return packet(11900, 8250);
+    });
+    await tester.enterText(_field(3), '14.6');
+    await _tap(tester, 'Save to BattMon');
+    expect(writes, 0);
+    await tester.enterText(_field(3), '11.9');
+    await _tap(tester, 'Save to BattMon');
+    expect(writes, 1);
+    expect(result, [true]);
+  });
+
   testWidgets(
     'Disconnect discards the unsaved battery form and keeps Settings open',
     (tester) async {

@@ -13,20 +13,17 @@
 #include "../../Common/BattMonAdc.h"
 #include "BatteryEstimate.h"
 #include "BattMonBle.h"
+#include "ChargeTime.h"
 
 // C++11 requires storage for these constants declared in BatteryEstimate.h.
 constexpr char BatteryEstimate::key[];                          // Versioned NVS key.
 constexpr BatteryEstimate::Profile BatteryEstimate::profiles[];  // Battery profile table.
 
 namespace {
-/// Interval between scheduled battery samples in microseconds.
-constexpr int64_t sampleIntervalUs = 30LL * 1000000;
 /// Minimum interval between net-charge checkpoint attempts in microseconds.
 constexpr int64_t checkpointIntervalUs = 5 * 60LL * 1000000;
 /// Divisor for converting integrated ampere-microseconds to amp-hours.
 constexpr double microsecondsPerHour = 3600.0 * 1000000.0;
-/// Milliseconds of inactivity before putting the TFT to sleep.
-constexpr uint32_t displayTimeoutMs = 60000;
 /// Milliseconds the debounced Pair button must stay pressed to open pairing.
 constexpr uint32_t pairHoldMs = 3000;
 /// ADS1115 input connected to the Hall current sensor output.
@@ -173,19 +170,20 @@ struct ChargeCounter {
     /// Updates the counter and charge estimate, checkpointing changed totals to NVS.
     /// @param values Latest voltage and current readings. NaN current breaks integration.
     /// @param now Sample timestamp in microseconds since boot from esp_timer_get_time().
-    /// @note Integration uses consecutive valid samples at most 45 seconds apart.
-    void sample(const Measurements& values, int64_t now) {
+    /// @param missed True if a scheduled poll was missed.
+    void sample(const Measurements& values, int64_t now, bool missed) {
         const float current = values.current;  // Signed amps at the end of this interval.
         // Microseconds between polls, zero until a previous sample exists.
         const int64_t elapsedUs = previousSampleUs >= 0 ? now - previousSampleUs : 0;
         // Both endpoints must be valid and close enough in time to integrate.
-        const bool intervalValid = elapsedUs > 0 && isfinite(current) && isfinite(previousCurrent) &&
-                                   elapsedUs <= sampleIntervalUs + sampleIntervalUs / 2;
+        const bool continuous = elapsedUs > 0 && !missed;
+        const bool intervalValid = continuous && isfinite(current) && isfinite(previousCurrent);
         if (intervalValid) {
             netAmpHours += (previousCurrent + current) * 0.5 * elapsedUs / microsecondsPerHour;
         } else if (elapsedUs > 0 || !isfinite(current)) {
             gap = true;
         }
+        estimate.sampleVoltage(values.voltage, continuous, now);
         estimate.update(previousCurrent, current, elapsedUs, intervalValid, values.voltage, now);
         previousSampleUs = now;
         previousCurrent = current;
@@ -289,10 +287,14 @@ void printEstimate(Print& output) {
     }
 }
 
-/// Writes the estimated hours to reserve, the reserve status, or an unavailable value.
+/// Show time to full while charging, including when below the reserve.
 /// @param output Text destination.
 void printRuntime(Print& output) {
-    if (estimate.reserveReached()) {
+    if (chargeDirection(latest.current) == ChargeDirection::Charging) {
+        char text[32];
+        chargeTime::format(text, estimate.hoursToFull());
+        output.printf("Est. time to full: %s\n", text);
+    } else if (estimate.reserveReached()) {
         output.println("Reserve reached");
     } else {
         printMeasurement(output, "Est. runtime", "h", estimate.hoursToReserve(), false);
@@ -367,11 +369,11 @@ const char* directionLabel(float current) {
 }
 
 /// Queues the latest measurements and estimate for publication by the BLE task.
-void publishReport() {
+void publishReport(uint16_t pollSeconds) {
     battmonBle::publish(
         {latest.voltage, latest.current, latest.power, estimate.available() ? estimate.percent() : NAN,
-         estimate.hoursToReserve(), estimate.available() ? estimate.hasGap() : charge.gap,
-         estimate.reserveReached()},
+         estimate.hoursToReserve(), estimate.hoursToFull(), estimate.available() ? estimate.hasGap() : charge.gap,
+         estimate.reserveReached(), estimate.lowChargeWarning(), estimate.voltageWarning(), pollSeconds},
         chargeDirection(latest.current));
 }
 
@@ -403,7 +405,9 @@ void drawCentered(const char* text, int y, int size, uint16_t color = ST77XX_WHI
 /// @param label Left-aligned measurement name.
 /// @param value Formatted reading to align against the right edge.
 /// @param color RGB565 label color, including the gap warning color.
-void drawHomeRow(int y, const char* label, const char* value, uint16_t color = ST77XX_CYAN) {
+/// @param percent Optional charge level for the fixed-width track behind the value.
+void drawHomeRow(int y, const char* label, const char* value, uint16_t color = ST77XX_CYAN,
+                 double percent = NAN) {
     const int right = screen.width() - margin;  // Exclusive right edge in pixels.
     const int labelWidth = cellWidth * strlen(label);  // Label width at scale 1 in pixels.
     const int valueWidth = cellWidth * strlen(value);  // Reading width at scale 1 in pixels.
@@ -411,15 +415,26 @@ void drawHomeRow(int y, const char* label, const char* value, uint16_t color = S
     while (size > 1 && labelWidth * 2 + valueWidth * size + 6 > right - margin) {
         --size;
     }
-    const int x = right - valueWidth * size;  // Left edge of the scaled reading in pixels.
-    const int labelSize = margin + labelWidth * 3 + 6 <= x ? 3 : 2;  // Label scale with a 6 px gap.
+    // Reserve enough width for "100.0%" even when fewer digits are shown.
+    const bool bar = isfinite(percent);
+    const int width = bar ? 114 : valueWidth * size;
+    const int x = right - width;
+    const int labelSize = margin + labelWidth * 3 + 6 <= x ? 3 : 2;
     screen.setTextSize(labelSize);
     screen.setTextColor(color);
     screen.setCursor(margin, y - cellHeight * labelSize / 2);
     screen.print(label);
+    if (bar) {
+        const int filled = lround(width * constrain(percent, 0.0, 100.0) / 100.0);
+        screen.fillRoundRect(x, y - 12, width, 24, 3, 0x2124);  // Charcoal track.
+        if (filled > 0) {
+            const uint16_t fill = color == ST77XX_RED ? 0x9000 : 0x032A;  // Dark red or green.
+            screen.fillRoundRect(x, y - 12, filled, 24, 3, fill);
+        }
+    }
     screen.setTextSize(size);
     screen.setTextColor(ST77XX_WHITE);
-    screen.setCursor(x, y - cellHeight * size / 2);
+    screen.setCursor(x + (width - valueWidth * size) / 2, y - cellHeight * size / 2);
     screen.print(value);
 }
 
@@ -441,18 +456,32 @@ void drawHome() {
     drawCentered(directionLabel(latest.current), 14, 3, ST77XX_CYAN);
     char text[32];  // Shared buffer for the charge percentage and each measurement.
     if (estimate.available()) {
-        snprintf(text, sizeof(text), "%.1f%%", estimate.percent());
+        const double percent = estimate.percent();
+        snprintf(text, sizeof(text), "%.1f%%", percent);
         const bool gap = estimate.hasGap();  // Selects the warning label and color.
-        drawHomeRow(41, gap ? "Est (gap)" : "Est", text, gap ? ST77XX_YELLOW : ST77XX_CYAN);
+        if (estimate.lowChargeWarning()) {
+            drawHomeRow(41, gap ? "LOW (gap)" : "LOW Est", text, ST77XX_RED, percent);
+        } else {
+            drawHomeRow(41, gap ? "Est (gap)" : "Est", text, gap ? ST77XX_YELLOW : ST77XX_CYAN, percent);
+        }
     } else {
         drawCentered("Estimate pending", 41, 3);
     }
     formatReading(text, latest.voltage, false);
-    drawHomeRow(68, "Volts", text);
+    if (estimate.voltageWarning()) {
+        drawHomeRow(68, estimate.voltageWarning() == 1 ? "LOW V" : "HIGH V", text, ST77XX_RED);
+    } else {
+        drawHomeRow(68, "Volts", text);
+    }
     formatReading(text, latest.current, true);
     drawHomeRow(95, "Amps", text);
-    formatReading(text, latest.power, true);
-    drawHomeRow(122, "Watts", text);
+    if (chargeDirection(latest.current) == ChargeDirection::Charging) {
+        chargeTime::format(text, estimate.hoursToFull());
+        drawHomeRow(122, "To full", text);
+    } else {
+        formatReading(text, latest.power, true);
+        drawHomeRow(122, "Watts", text);
+    }
 }
 
 /// Give the selected measurement most of the screen on the individual D1 pages.
@@ -497,7 +526,14 @@ void drawPage() {
             }
             break;
         case Page::Runtime:
-            if (estimate.reserveReached()) {
+            if (chargeDirection(latest.current) == ChargeDirection::Charging) {
+                drawCentered("Est. to full", 24, 3, ST77XX_CYAN);
+                chargeTime::format(text, estimate.hoursToFull());
+                drawCentered(text, 76, 5);
+                if (estimate.available() && estimate.hasGap()) {
+                    drawCentered("Unmeasured gap", 118, 2, ST77XX_YELLOW);
+                }
+            } else if (estimate.reserveReached()) {
                 drawCentered("Reserve", 44, 4, ST77XX_YELLOW);
                 drawCentered("reached", 90, 4, ST77XX_YELLOW);
             } else {
@@ -512,7 +548,8 @@ void drawScreen() {
     screen.fillScreen(ST77XX_BLACK);
     const uint32_t pairingSeconds = battmonBle::pairingSeconds();  // Zero selects the regular page.
     if (pairingSeconds > 0) {
-        drawCentered("Pair with phone", 12, 2, ST77XX_CYAN);
+        const char* name = battmonBle::displayName();
+        drawCentered(*name ? name : "Pair with phone", 12, 2, ST77XX_CYAN);
         drawCentered(battmonBle::identifier(), 39, 3);
         char text[24];  // Scratch space for the six-digit code and countdown.
         const uint32_t passkey = battmonBle::passkey();  // Pairing code or noPasskey while waiting.
@@ -582,7 +619,7 @@ void updateDisplay(uint32_t now, bool redraw) {
         lastActivityMs = now;
         redraw = true;
     }
-    if (displayAwake && now - lastActivityMs >= displayTimeoutMs) {
+    if (displayAwake && estimate.timing().displayExpired(now, lastActivityMs)) {
         digitalWrite(TFT_BACKLITE, LOW);
         tft.sendCommand(ST77XX_SLPIN);
         displayAwake = false;
@@ -626,7 +663,7 @@ void setup() {
 
     busReady = Wire.begin(SDA, SCL, 100000);
     Wire.setTimeOut(20);
-    battmonBle::begin();
+    battmonBle::begin(estimate);
     Serial.printf("Bluetooth: %s\n", battmonBle::identifier());
     lastActivityMs = millis();
 }
@@ -636,25 +673,28 @@ void loop() {
     battmonBle::update();
     const bool serialChanged = handleSerial();  // A USB command saved a new estimate.
     // A successful BLE or USB change requests an immediate sample.
-    const bool settingsChanged = battmonBle::processSettings(estimate) || serialChanged;
+    const bool settingsChanged = battmonBle::processRequests(estimate) || serialChanged;
 
-    /// Next regular poll deadline in microseconds since boot. Zero starts immediately.
-    static int64_t nextSampleUs = 0;
+    static PollSchedule polls;
     const int64_t now = esp_timer_get_time();  // Monotonic poll time in µs since boot.
-    const bool sampleDue = now >= nextSampleUs;  // Only a scheduled poll advances the deadline.
+    const bool sampleDue = polls.due(now);
     if (sampleDue || settingsChanged) {
         // A new estimate needs a current baseline before the next regular poll.
         latest = sampleMeasurements();
-        charge.sample(latest, now);
+        charge.sample(latest, now, polls.missed(now));
+        const uint16_t pollSeconds = polls.schedule(now, latest.current,
+            !isfinite(latest.voltage) || estimate.needsFastPoll(),
+            estimate.timing().maxPollSeconds, settingsChanged);
         if (sampleDue) {
-            nextSampleUs = now + sampleIntervalUs;
             printSampleTime(Serial, now);
             printMeasurements(Serial, latest);
             printNetCharge(Serial);
             printEstimate(Serial);
             printRuntime(Serial);
+            Serial.printf("Poll interval: %u s, display timeout: %u s\n",
+                          pollSeconds, estimate.timing().displaySeconds);
         }
-        publishReport();
+        publishReport(pollSeconds);
     }
     updateDisplay(millis(), sampleDue || settingsChanged);
     delay(2);
