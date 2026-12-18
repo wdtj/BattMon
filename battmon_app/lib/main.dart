@@ -97,6 +97,15 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   /// Active monitor settings page, closed when its connection ends.
   MaterialPageRoute<bool>? _settingsRoute;
+  final _settingsRefresh = ValueNotifier<int>(0);
+
+  // A successful settings change prompts a report on every connected phone.
+  // Only an open battery form needs another settings read.
+  void _refreshOpenSettings() {
+    if (_status == 'connected' && _settingsRoute?.isActive == true) {
+      _settingsRefresh.value++;
+    }
+  }
 
   /// Listens for Bluetooth events while the screen is mounted on Android.
   @override
@@ -117,7 +126,10 @@ class _MonitorScreenState extends State<MonitorScreen>
   /// Refresh Android bonds when the app returns to the resumed [state].
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _invoke('refreshPaired');
+    if (state == AppLifecycleState.resumed) {
+      _invoke('refreshPaired');
+      _refreshOpenSettings();
+    }
   }
 
   /// Stops the staleness timer and releases the native event subscription.
@@ -126,6 +138,7 @@ class _MonitorScreenState extends State<MonitorScreen>
     WidgetsBinding.instance.removeObserver(this);
     _expiry?.cancel();
     _subscription?.cancel();
+    _settingsRefresh.dispose();
     super.dispose();
   }
 
@@ -220,6 +233,7 @@ class _MonitorScreenState extends State<MonitorScreen>
           _error = null;
         });
         if (!_stale) {
+          _refreshOpenSettings();
           _expiry = Timer(reading.staleAfter - elapsed, () {
             if (mounted) setState(() => _stale = true);
           });
@@ -649,7 +663,9 @@ class _MonitorScreenState extends State<MonitorScreen>
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: connected
-                    ? () => _openSettingsPage(const BatterySettingsScreen())
+                    ? () => _openSettingsPage(
+                        BatterySettingsScreen(refresh: _settingsRefresh),
+                      )
                     : null,
               ),
               if (_notificationsEnabled != null)

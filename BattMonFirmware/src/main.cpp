@@ -11,6 +11,7 @@
 #include <driver/rtc_io.h>
 #include <esp32-hal-tinyusb.h>
 #include <esp_private/esp_clk.h>
+#include <esp_random.h>
 #include <esp_rom_crc.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
@@ -925,7 +926,7 @@ void setup() {
     loadCurrentCalibration();
     printCalibration();
     charge.restore();
-    estimate.restore();
+    estimate.restore(esp_random());
 
     if (deepWake && resumeMonitor()) {
         // Refresh on an early button wake without postponing the regular poll.

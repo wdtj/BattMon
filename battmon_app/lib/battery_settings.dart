@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show Listenable, listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -78,8 +79,9 @@ class _Settings {
     this.alerts,
     this.chargeLimits,
     this.timing,
-    this.factors,
-  );
+    this.factors, {
+    this.revision,
+  });
 
   final int version;
 
@@ -106,13 +108,18 @@ class _Settings {
   final _Timing? timing;
   final _Factors? factors;
 
-  static const _lengths = [0, 10, 18, 26, 30, 34, 34, 38];
+  /// Only a live v8 settings packet carries the monitor's revision.
+  final int? revision;
+
+  static const _lengths = [0, 10, 18, 26, 30, 34, 34, 38, 42];
 
   /// Validate [bytes] read from the settings characteristic.
   static _Settings? decode(Uint8List? bytes, {bool preset = false}) {
     if (bytes == null || bytes.isEmpty) return null;
     final version = bytes.first;
-    if (version >= _lengths.length || bytes.length != _lengths[version]) {
+    if (version >= _lengths.length ||
+        bytes.length != _lengths[version] ||
+        (preset && version >= 8)) {
       return null;
     }
     // View the little-endian fields directly in the received packet.
@@ -185,6 +192,7 @@ class _Settings {
       chargeLimits,
       timing,
       factors,
+      revision: version >= 8 ? data.getUint32(38, Endian.little) : null,
     );
     if (settings.profile == _unconfigured) {
       if (preset ||
@@ -207,6 +215,28 @@ class _Settings {
     }
     return settings;
   }
+
+  // The charge changes as the battery runs. Compare it separately when
+  // verifying a requested starting method, never as an edit to the settings.
+  bool sameConfiguration(_Settings other) =>
+      version == other.version &&
+      profile == other.profile &&
+      capacity == other.capacity &&
+      reserve == other.reserve &&
+      criteria == other.criteria &&
+      alerts == other.alerts &&
+      chargeLimits == other.chargeLimits &&
+      timing == other.timing &&
+      factors == other.factors;
+
+  // Older monitors expose the starting method but no revision. A change
+  // in source is distinguishable from normal movement of the percentage.
+  bool sameSnapshot(_Settings other) =>
+      revision == other.revision &&
+      sameConfiguration(other) &&
+      (revision != null ||
+          ((charge == _waitForFull) == (other.charge == _waitForFull) &&
+              voltageEstimate == other.voltageEstimate));
 
   /// Allow charge to drift between write and readback, but verify a requested
   /// reset actually changed the estimate's source.
@@ -258,6 +288,7 @@ class _Settings {
         ..setUint16(34, f.efficiency, Endian.little)
         ..setUint16(36, f.peukert, Endian.little);
     }
+    if (version >= 8) data.setUint32(38, revision!, Endian.little);
     return data.buffer.asUint8List();
   }
 }
@@ -288,8 +319,10 @@ String _decimal(double value) =>
 
 /// Edits the battery settings stored on the connected BattMon.
 class BatterySettingsScreen extends StatefulWidget {
-  /// The optional [key] identifies this form and its editing state.
-  const BatterySettingsScreen({super.key});
+  const BatterySettingsScreen({super.key, this.refresh});
+
+  /// Hints from the connected monitor or a return to the foreground.
+  final Listenable? refresh;
 
   @override
   State<BatterySettingsScreen> createState() => _BatterySettingsScreenState();
@@ -354,15 +387,64 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
 
   /// Locks editing while the write and confirmation read are in progress.
   bool _saving = false;
+  bool _presetBusy = false;
+  bool _reading = false;
+  bool _refreshDue = false;
+  bool _conflict = false;
+  String? _refreshError;
+
+  // Compare the raw draft so incomplete numbers and unsubmitted choices
+  // survive a remote change, including edits made while a read is in flight.
+  List<Object?> _baseline = const [];
+  List<Object?> get _draft => [
+    _profile,
+    _capacity.text,
+    _reserve.text,
+    _efficiency.text,
+    _peukert.text,
+    _start,
+    _charge.text,
+    _restConfirmed,
+    _automatic,
+    _voltage.text,
+    _tail.text,
+    _duration.text,
+    _low.text,
+    _high.text,
+    _margin.text,
+    _persistence.text,
+    _lowCharge.text,
+    _chargeMargin.text,
+    _maxPoll.text,
+    _displayTimeout.text,
+  ];
+
+  bool get _canSave =>
+      !_saving &&
+      !_presetBusy &&
+      !_reading &&
+      !_conflict &&
+      _refreshError == null;
 
   @override
   void initState() {
     super.initState();
+    widget.refresh?.addListener(_refresh);
     _load();
   }
 
   @override
+  void didUpdateWidget(BatterySettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refresh != widget.refresh) {
+      oldWidget.refresh?.removeListener(_refresh);
+      widget.refresh?.addListener(_refresh);
+    }
+  }
+
+  @override
   void dispose() {
+    widget.refresh?.removeListener(_refresh);
     _capacity.dispose();
     _reserve.dispose();
     _efficiency.dispose();
@@ -450,36 +532,82 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     _duration.text = '180';
   }
 
-  Future<void> _load() async {
+  // Android permits a single outstanding settings operation. A new report
+  // during a read can reflect a later save, so keep one follow-up read.
+  void _refresh() {
+    if (_conflict || _error != null || _needsReconnect) return;
+    if (_reading || _saving) {
+      _refreshDue = true;
+      return;
+    }
+    _load(refresh: true);
+  }
+
+  Future<_Settings> _readSettings() async {
+    final bytes = await _channel.invokeMethod<Uint8List>('readSettings');
+    final settings = _Settings.decode(bytes);
+    if (settings == null) {
+      throw PlatformException(
+        code: 'invalid_settings',
+        message: 'BattMon returned invalid battery settings.',
+      );
+    }
+    return settings;
+  }
+
+  Future<void> _load({bool refresh = false}) async {
+    if (_reading || _saving) return;
     setState(() {
-      _error = null;
-      _saved = null;
-      _showErrors = false;
+      _reading = true;
+      _refreshDue = false;
+      if (!refresh) {
+        _error = _refreshError = null;
+        _conflict = false;
+        _saved = null;
+      }
     });
     try {
-      // Raw settings characteristic returned by the Android bridge.
-      final bytes = await _channel.invokeMethod<Uint8List>('readSettings');
+      final saved = await _readSettings();
       if (!mounted) return;
-      // Validated settings, or null for malformed or unsupported data.
-      final saved = _Settings.decode(bytes);
-      if (saved == null) {
-        setState(() => _error = 'BattMon returned invalid battery settings.');
-        return;
+      _refreshError = null;
+      final previous = _saved;
+      if (previous != null) {
+        if (previous.sameSnapshot(saved)) return;
+        if (!listEquals(_baseline, _draft)) {
+          _conflict = true;
+          return;
+        }
       }
-      setState(() {
-        _saved = saved;
-        _presetName = null;
-        _fill(saved);
-      });
+      _saved = saved;
+      _presetName = null;
+      _fill(saved);
+      _baseline = _draft;
     } on PlatformException catch (error) {
-      // The platform error distinguishes a timeout from a retryable read error.
-      if (_handleTimeout(error)) return;
-      if (mounted) {
-        setState(() => _error = error.message ?? 'Could not read settings.');
+      if (!mounted) return;
+      if (refresh) {
+        _refreshFailed(error);
+      } else if (!_handleTimeout(error)) {
+        _error = error.message ?? 'Could not read settings.';
       }
     } on MissingPluginException {
-      if (mounted) setState(() => _error = 'Battery settings are unavailable.');
+      if (refresh) {
+        _refreshFailed();
+      } else {
+        _error = 'Battery settings are unavailable.';
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _reading = false);
+        if (_refreshDue) _refresh();
+      }
     }
+  }
+
+  void _refreshFailed([PlatformException? error]) {
+    _needsReconnect = error?.code == 'settings_timeout';
+    _refreshError = _needsReconnect
+        ? 'Settings timed out. Disconnect and reconnect to BattMon before saving.'
+        : 'Could not check for changes. Retry before saving.';
   }
 
   // A preset supplies battery parameters only. Decide whether to keep the
@@ -512,6 +640,18 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     }
     _fillCriteria(saved.criteria);
     if (_waiting) _seedCriteria();
+  }
+
+  // A preset dialog can open after a native storage read. Keep it from
+  // covering a save in progress or starting a second preset operation.
+  Future<void> _usePreset(Future<void> Function() action) async {
+    if (_saving || _presetBusy) return;
+    setState(() => _presetBusy = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => _presetBusy = false);
+    }
   }
 
   Future<void> _loadPreset() async {
@@ -563,8 +703,26 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
 
   /// Write [requested] settings and confirm them against the module’s reply.
   Future<void> _save(_Settings requested) async {
-    if (_saving) return;
+    if (!_canSave) return;
     setState(() => _saving = true);
+    // Older monitors have no atomic revision check. Detect changes made
+    // since the form opened before sending them a legacy write.
+    if (requested.version < 8) {
+      try {
+        final latest = await _readSettings();
+        if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+        if (!_saved!.sameSnapshot(latest)) _conflict = true;
+      } on PlatformException catch (error) {
+        _refreshFailed(error);
+      } on MissingPluginException {
+        _refreshFailed();
+      }
+      if (!mounted) return;
+      if (_conflict || _refreshError != null) {
+        setState(() => _saving = false);
+        return;
+      }
+    }
     try {
       // Bytes read back from the module after Android completes the write.
       final bytes = await _channel.invokeMethod<Uint8List>(
@@ -576,22 +734,21 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
       final applied = _Settings.decode(bytes);
       // Charge can drift between the write and the confirmation read.
       if (applied != null &&
-          applied.version == requested.version &&
-          applied.confirmsCharge(requested.charge) &&
-          applied.profile == requested.profile &&
-          applied.capacity == requested.capacity &&
-          applied.reserve == requested.reserve &&
-          applied.criteria == requested.criteria &&
-          applied.alerts == requested.alerts &&
-          applied.chargeLimits == requested.chargeLimits &&
-          applied.timing == requested.timing &&
-          applied.factors == requested.factors) {
+          applied.sameConfiguration(requested) &&
+          applied.confirmsCharge(requested.charge)) {
         Navigator.pop(context, true);
         return;
       }
     } on PlatformException catch (error) {
       // A timeout error requires reconnection before the next settings request.
       if (_handleTimeout(error)) return;
+      if (error.code == 'settings_stale' && mounted) {
+        setState(() {
+          _saving = false;
+          _conflict = true;
+        });
+        return;
+      }
       if (error.code == 'initialization_rejected' && mounted) {
         setState(() {
           _saving = false;
@@ -599,6 +756,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           _startError = error.message ?? 'Starting charge rejected.';
         });
         _showSection(_startSection);
+        if (_refreshDue) _refresh();
         return;
       }
       // A failed readback can follow a successful write. Never replay it.
@@ -648,7 +806,50 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
               )
             : saved == null
             ? const Center(child: CircularProgressIndicator())
-            : _form(saved, theme),
+            : LayoutBuilder(
+                builder: (context, bounds) => Column(
+                  children: [
+                    if (_conflict || _refreshError != null)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: bounds.maxHeight * 0.6,
+                        ),
+                        child: SingleChildScrollView(
+                          child: _changeNotice(theme),
+                        ),
+                      ),
+                    Expanded(child: _form(saved, theme)),
+                  ],
+                ),
+              ),
+      ),
+    );
+  }
+
+  // Keep the warning and recovery action visible even at the end of the form.
+  Widget _changeNotice(ThemeData theme) {
+    return Material(
+      color: theme.colorScheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              _refreshError ?? 'Settings changed on BattMon. Your edits are still here. Reload before saving.',
+              style: TextStyle(color: theme.colorScheme.onErrorContainer),
+            ),
+            if (!_needsReconnect)
+              TextButton(
+                onPressed: _reading || _presetBusy
+                    ? null
+                    : _conflict
+                    ? _load
+                    : _refresh,
+                child: Text(_conflict ? 'Discard edits and reload' : 'Retry'),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -743,8 +944,13 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           preset &&
           saved.version >= 6 &&
           (factors == null || factors == _profileFactors(profile));
+      // Presets never carry a monitor's revision. Custom factors need v7.
       final settings = _Settings(
-        portablePreset ? 5 : saved.version,
+        portablePreset
+            ? 5
+            : preset && saved.version >= 7
+            ? 7
+            : saved.version,
         profile,
         capacity,
         reserve,
@@ -756,13 +962,16 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
         chargeLimits,
         timing,
         portablePreset ? null : factors,
+        revision: preset ? null : saved.revision,
       );
       if (!preset) return _save(settings);
-      final name = await _savePreset(context, settings, _presetName);
-      if (mounted && name != null) {
-        setState(() => _presetName = name);
-        _presetMessage(context, 'Saved “$name” on this phone.');
-      }
+      await _usePreset(() async {
+        final name = await _savePreset(context, settings, _presetName);
+        if (mounted && name != null) {
+          if (_saved == saved) setState(() => _presetName = name);
+          _presetMessage(context, 'Saved “$name” on this phone.');
+        }
+      });
     }
 
     return SingleChildScrollView(
@@ -771,7 +980,9 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           OutlinedButton.icon(
-            onPressed: _saving ? null : _loadPreset,
+            onPressed: _saving || _presetBusy
+                ? null
+                : () => _usePreset(_loadPreset),
             icon: const Icon(Icons.folder_open),
             label: const Text('Load preset'),
           ),
@@ -1053,13 +1264,15 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           ],
           const SizedBox(height: 24),
           OutlinedButton.icon(
-            onPressed: _saving ? null : () => submit(preset: true),
+            onPressed: _saving || _presetBusy
+                ? null
+                : () => submit(preset: true),
             icon: const Icon(Icons.bookmark_add_outlined),
             label: const Text('Save as preset'),
           ),
           const SizedBox(height: 8),
           FilledButton(
-            onPressed: _saving ? null : () => submit(preset: false),
+            onPressed: _canSave ? () => submit(preset: false) : null,
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
               child: Text(

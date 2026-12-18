@@ -2,9 +2,11 @@ package com.example.battmon_app
 
 fun main() {
     check(!BatterySettingsPacket.valid(byteArrayOf()))
-    for ((index, length) in listOf(10, 18, 26, 30, 34, 34, 38).withIndex()) {
+    val lengths = listOf(10, 18, 26, 30, 34, 34, 38, 42)
+    for ((index, length) in lengths.withIndex()) {
         val bytes = ByteArray(length)
-        bytes[0] = (index + 1).toByte()
+        val version = index + 1
+        bytes[0] = version.toByte()
         check(BatterySettingsPacket.valid(bytes))
         check(!BatterySettingsPacket.valid(bytes.copyOf(length - 1)))
         check(!BatterySettingsPacket.valid(bytes.copyOf(length + 1)))
@@ -13,11 +15,13 @@ fun main() {
         bytes[9] = -1
         check(!BatterySettingsPacket.preset(bytes))
         bytes[8] = -1
-        check(BatterySettingsPacket.preset(bytes))
+        check(BatterySettingsPacket.preset(bytes) == (version < 8))
     }
     check(!BatterySettingsPacket.valid(ByteArray(34).apply { this[0] = 7 }))
     check(!BatterySettingsPacket.valid(ByteArray(38).apply { this[0] = 6 }))
     check(!BatterySettingsPacket.valid(ByteArray(38).apply { this[0] = 8 }))
+    check(!BatterySettingsPacket.valid(ByteArray(42).apply { this[0] = 7 }))
+    check(!BatterySettingsPacket.valid(ByteArray(42).apply { this[0] = 9 }))
     val beforeNames = MonitorServices(name = false, alerts = false, phones = false)
     val beforePhones = MonitorServices(name = true, alerts = true, phones = false)
     val complete = MonitorServices(name = true, alerts = true, phones = true)
@@ -38,8 +42,8 @@ fun main() {
     check(!beforeNames.missingFromCache(null))
     check(!beforeNames.missingFromCache(ByteArray(30).apply { this[0] = 4 }))
     check(!beforeNames.missingFromCache(ByteArray(34).apply { this[0] = 7 }))
-    for (version in 5..7) {
-        val packet = ByteArray(if (version == 7) 38 else 34).apply { this[0] = version.toByte() }
+    for (version in 5..8) {
+        val packet = ByteArray(lengths[version - 1]).apply { this[0] = version.toByte() }
         check(beforeNames.missingFromCache(packet))
         check(complete.copy(name = false).missingFromCache(packet))
         check(complete.copy(alerts = false).missingFromCache(packet))

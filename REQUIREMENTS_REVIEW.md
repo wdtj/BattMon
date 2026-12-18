@@ -4,7 +4,7 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The current build passed 60 host firmware tests, 54 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. Physical sensors, power consumption and board wake remain unverified.
+The current build passed 63 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. Physical sensors, power consumption and board wake remain unverified.
 
 ## Calibration and battery settings follow-up
 
@@ -40,7 +40,17 @@ The [clock and scheduling tests](BattMonFirmware/test/test_battery_settings/test
 2. **Verify deep sleep on the board.** Run the timing, reconnect and power checks above. Tune the advertising window using observed connection success and current draw.
 3. **Verify pairing recovery and revocation.** Run the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check). Verify removal of an offline and a connected phone and check local recovery after losing all phones.
 4. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
-5. **Synchronize settings across phones and check radio power.** Test an open settings form on phone B while A saves. Prevent B from overwriting newer settings silently. Measure radio activity between events.
+5. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
+
+## Two-phone settings check
+
+With BattMon 1.0.3 on both phones, the Galaxy S9+ changed the Feather display
+timeout from 60 to 61 seconds. The S25 Ultra's open form updated to 61 seconds
+without reopening it. With an unsaved 62-second draft on the S25 Ultra, the S9+
+restored 60 seconds. The S25 Ultra retained the draft, displayed the conflict
+warning and disabled **Save to BattMon**. After **Discard edits and reload**,
+both forms showed 60 seconds and allowed saving. The Feather's USB output
+independently confirmed the 60-second timeout.
 
 ## Coverage by requirement
 
@@ -66,7 +76,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
 | BM-016 | Present | AlertJournal.h, BattMonBluetooth.kt and MonitoringService.kt handle per-phone pending events, acknowledgments and background delivery. Run the [two-phone bench check](battmon_app/README.md#two-phone-bench-check), including a power cycle. |
 | BM-017 | Present | Paired phones can list peer codes and remove a different phone with confirmation and readback. Pairings.h and main.cpp handle the local D0 + D1 hold and separate D2 confirmation. Verify on real devices. |
-| BM-018 | Partial | Settings are validated, saved and read back by the writer. BattMonBle.cpp processRequests sends a report after edits. No refresh of another phone’s open settings form was found. Test conflicting edits. |
+| BM-018 | Present | SharedSettings.h checks a revision before the Feather applies a write. Reports refresh clean forms. A conflicting edit stays visible with saving disabled until reload. Firmware tests cover two writes with the same revision. Flutter tests cover refresh, conflicts and local presets. |
 | BM-019 | Present | main.cpp updateDisplay sleeps the panel, disables the backlight and consumes the wake press. Check all buttons, pairing countdown and monitoring with the display off. |
 | BM-020 | Present | sampleMeasurements multiplies same-poll voltage and signed current. Invalid inputs leave power unavailable. Verify both signs and each failed channel. |
 | BM-021 | Present | sampleVoltage runs independently of current integration. It tracks persistence, resets interrupted windows and retains active warnings through invalid readings. Test both recovery boundaries. |

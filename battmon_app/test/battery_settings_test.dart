@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:battmon_app/battery_settings.dart';
@@ -97,11 +98,26 @@ Uint8List _factorPacket({
   return data.buffer.asUint8List();
 }
 
+Uint8List _revisionPacket(
+  int revision, {
+  int reserve = 2000,
+  int charge = 8250,
+}) {
+  final data = ByteData(42);
+  data.buffer.asUint8List().setAll(0, _factorPacket(charge: charge));
+  data
+    ..setUint8(0, 8)
+    ..setUint16(6, reserve, Endian.little)
+    ..setUint32(38, revision, Endian.little);
+  return data.buffer.asUint8List();
+}
+
 /// Use [tester] to open the form with [handler] answering native method calls.
 Future<List<bool?>> _open(
   WidgetTester tester,
-  Future<Object?> Function(MethodCall) handler,
-) async {
+  Future<Object?> Function(MethodCall) handler, {
+  Listenable? refresh,
+}) async {
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
     const MethodChannel('battmon/bluetooth'),
     handler,
@@ -113,7 +129,9 @@ Future<List<bool?>> _open(
       .state<NavigatorState>(find.byType(Navigator))
       .push<bool>(
         // The form does not need the route builder context.
-        MaterialPageRoute<bool>(builder: (_) => const BatterySettingsScreen()),
+        MaterialPageRoute<bool>(
+          builder: (_) => BatterySettingsScreen(refresh: refresh),
+        ),
       )
       .then(result.add);
   await tester.pumpAndSettle();
@@ -139,6 +157,166 @@ Future<void> _tap(WidgetTester tester, String text) async {
 /// In each widget test, `tester` drives the form and `call` represents a method
 /// request to the mock Bluetooth bridge. Each `result` records route completion.
 void main() {
+  testWidgets('Reports coalesce and the next save uses the latest revision', (
+    tester,
+  ) async {
+    final refresh = ValueNotifier(0);
+    final pending = Completer<Uint8List>();
+    var reads = 0;
+    final writes = <Uint8List>[];
+    const revision = 0xfedcba98;
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') {
+        if (++reads == 1) return _revisionPacket(1);
+        if (reads == 2) return pending.future;
+        return _revisionPacket(revision, reserve: 2500);
+      }
+      writes.add(call.arguments as Uint8List);
+      refresh.value++; // The Feather reports while confirming this save.
+      return _revisionPacket(revision + 1, reserve: 3100, charge: 8248);
+    }, refresh: refresh);
+    refresh.value++;
+    await tester.pump();
+    refresh.value++;
+    refresh.value++;
+    await tester.pump();
+    expect(reads, 2);
+    pending.complete(_revisionPacket(2, reserve: 2200));
+    await tester.pumpAndSettle();
+    expect(reads, 3);
+    expect(tester.widget<TextField>(_field(1)).controller!.text, '25');
+    await tester.enterText(_field(1), '31');
+    await _tap(tester, 'Save to BattMon');
+    expect(
+      writes.single,
+      _revisionPacket(revision, reserve: 3100, charge: 0xffff),
+    );
+    expect(result, [true]);
+    expect(reads, 3);
+  });
+
+  testWidgets(
+    'Charge drift and conflicting updates preserve unfinished edits',
+    (tester) async {
+      final refresh = ValueNotifier(0);
+      var packet = _revisionPacket(7);
+      await _open(tester, (call) async {
+        expect(call.method, 'readSettings');
+        return packet;
+      }, refresh: refresh);
+      await tester.enterText(_field(1), '');
+      packet = _revisionPacket(7, charge: 8200);
+      refresh.value++;
+      await tester.pumpAndSettle();
+      final warning = find.textContaining('Settings changed on BattMon');
+      expect(warning, findsNothing);
+      expect(tester.widget<TextField>(_field(1)).controller!.text, isEmpty);
+
+      packet = _revisionPacket(8, reserve: 2300);
+      refresh.value++;
+      await tester.pumpAndSettle();
+      expect(warning, findsOneWidget);
+      expect(tester.widget<TextField>(_field(1)).controller!.text, isEmpty);
+      final save = find.widgetWithText(FilledButton, 'Save to BattMon');
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+      packet = _revisionPacket(9, reserve: 2700);
+      await _tap(tester, 'Discard edits and reload');
+      expect(warning, findsNothing);
+      expect(tester.widget<TextField>(_field(1)).controller!.text, '27');
+      expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+    },
+  );
+
+  testWidgets('A rejected stale save keeps the draft available as a preset', (
+    tester,
+  ) async {
+    final entries = <String, Uint8List>{};
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('battmon/presets'),
+      (call) async {
+        if (call.method == 'list') return entries;
+        final args = call.arguments as Map;
+        entries[args['name']] = args['settings'];
+        return null;
+      },
+    );
+    final refresh = ValueNotifier(0);
+    var packet = _revisionPacket(5);
+    var writes = 0;
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') return packet;
+      writes++;
+      throw PlatformException(code: 'settings_stale');
+    }, refresh: refresh);
+    await _tap(tester, 'Save as preset');
+    await tester.enterText(find.byType(TextFormField), 'Default');
+    await _tap(tester, 'Save preset');
+    expect(entries['Default'], _timingPacket(30, 60, charge: 0xffff));
+    // The confirmation snackbar briefly covers the bottom save button.
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    // Saving an unchanged form locally does not make it a draft.
+    packet = _revisionPacket(6, charge: 7900);
+    refresh.value++;
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Settings changed on BattMon'), findsNothing);
+    expect(find.textContaining('79% when opened'), findsOneWidget);
+    await tester.enterText(_field(2), '96.5');
+    await _tap(tester, 'Save to BattMon');
+    expect(writes, 1);
+    expect(result, isEmpty);
+    expect(find.textContaining('Settings changed on BattMon'), findsOneWidget);
+    expect(tester.widget<TextField>(_field(2)).controller!.text, '96.5');
+    final save = find.widgetWithText(FilledButton, 'Save to BattMon');
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    await _tap(tester, 'Save as preset');
+    await tester.enterText(find.byType(TextFormField), 'Draft');
+    await _tap(tester, 'Save preset');
+    expect(entries['Draft'], _factorPacket(charge: 0xffff, efficiency: 9650));
+    expect(writes, 1);
+  });
+
+  testWidgets('A refresh failure keeps edits and blocks saves until retry', (
+    tester,
+  ) async {
+    final refresh = ValueNotifier(0);
+    var reads = 0;
+    await _open(tester, (call) async {
+      expect(call.method, 'readSettings');
+      if (++reads == 2) throw PlatformException(code: 'settings_read');
+      return _revisionPacket(1);
+    }, refresh: refresh);
+    await tester.enterText(_field(1), '23');
+    refresh.value++;
+    await tester.pumpAndSettle();
+    final save = find.widgetWithText(FilledButton, 'Save to BattMon');
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    expect(tester.widget<TextField>(_field(1)).controller!.text, '23');
+    await _tap(tester, 'Retry');
+    expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+    expect(tester.widget<TextField>(_field(1)).controller!.text, '23');
+  });
+
+  testWidgets('Edits started during a refresh survive the incoming revision', (
+    tester,
+  ) async {
+    final refresh = ValueNotifier(0);
+    final pending = Completer<Uint8List>();
+    var reads = 0;
+    await _open(tester, (call) async {
+      expect(call.method, 'readSettings');
+      if (++reads == 1) return _revisionPacket(10);
+      return pending.future;
+    }, refresh: refresh);
+    refresh.value++;
+    await tester.pump();
+    await tester.enterText(_field(1), '29');
+    pending.complete(_revisionPacket(11, reserve: 3100));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Settings changed on BattMon'), findsOneWidget);
+    expect(tester.widget<TextField>(_field(1)).controller!.text, '29');
+  });
+
   testWidgets('Profile defaults and capacity hints follow battery chemistry', (
     tester,
   ) async {
@@ -690,7 +868,7 @@ void main() {
   });
 
   testWidgets(
-    'Disconnect discards the unsaved battery form and keeps Settings open',
+    'Reports refresh the open form until a disconnect discards its edits',
     (tester) async {
       // Retain the event sink so the test can disconnect during an edit.
       late MockStreamHandlerEventSink events;
@@ -712,13 +890,14 @@ void main() {
           },
         ),
       );
+      var packet = _revisionPacket(1);
       messenger.setMockMethodCallHandler(
         const MethodChannel('battmon/bluetooth'),
         // Allow the launch connect call before returning the current settings.
         (call) async {
           if (call.method == 'connect') return null;
           expect(call.method, 'readSettings');
-          return _packet();
+          return packet;
         },
       );
       await tester.pumpWidget(const MyApp());
@@ -726,6 +905,11 @@ void main() {
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
       await _tap(tester, 'Battery settings');
+      expect(tester.widget<TextField>(_field(1)).controller!.text, '20');
+      packet = _revisionPacket(2, reserve: 2500);
+      events.success({'type': 'report', 'value': Uint8List(18)..[0] = 1});
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(_field(1)).controller!.text, '25');
       await tester.enterText(_field(1), '30');
       events.success({'type': 'status', 'value': 'idle'});
       await tester.pumpAndSettle();
@@ -733,8 +917,27 @@ void main() {
       expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Connect'), findsOneWidget);
       expect(find.byType(TextField), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('A fresh read catches a conflicting legacy edit before writing', (
+    tester,
+  ) async {
+    var packet = _factorPacket();
+    final calls = <String>[];
+    final result = await _open(tester, (call) async {
+      calls.add(call.method);
+      return packet;
+    });
+    await tester.enterText(_field(1), '22');
+    packet = _factorPacket(peukert: 1150);
+    await _tap(tester, 'Save to BattMon');
+    expect(result, isEmpty);
+    expect(calls, ['readSettings', 'readSettings']);
+    expect(find.textContaining('Settings changed on BattMon'), findsOneWidget);
+    expect(tester.widget<TextField>(_field(1)).controller!.text, '22');
+  });
 
   testWidgets(
     'A reserve edit preserves charge and accepts a drifting estimate',
@@ -1044,7 +1247,10 @@ void main() {
     expect(find.text('Save to BattMon'), findsNothing);
     expect(result, isEmpty);
     await _tap(tester, 'Reload settings');
-    expect(reads, 2);
+    expect(
+      reads,
+      3,
+    ); // Initial load, legacy pre-write check and explicit reload.
     expect(writes, 1);
     expect(tester.widget<TextField>(_field(2)).controller!.text, isEmpty);
   });

@@ -73,7 +73,10 @@ public:
      * @details A restored estimate is marked uncertain because current was unmeasured
      * while the firmware was stopped.
      */
-    void restore() {
+    void restore(uint32_t revisionSeed = 0) {
+        // Reboot closes every settings page. Use a fresh token without
+        // changing the NVS layout or writing flash just to open a session.
+        revision = revisionSeed;
         Preferences preferences;  // Read-only access to saved and legacy estimates.
         if (!preferences.begin("battmon", true)) {
             return;
@@ -229,14 +232,16 @@ public:
                                            ? state.reserve : profiles[index].reserve;
                 // Only a matching profile and capacity can reuse the saved full-charge limits.
                 const bool sameBattery = index == state.profile && capacity == state.capacity;
-                return commit({capacity, capacity * (percent / 100.0), index, reserve,
-                               sameBattery ? state.criteria : Criteria{}, state.limits, state.warning,
-                               state.chargeLimits, 0, state.timing, Source::Tracked,
-                               ratesForProfile(index)}, true, now);
+                return commitSettings({capacity, capacity * (percent / 100.0), index, reserve,
+                                       sameBattery ? state.criteria : Criteria{}, state.limits, state.warning,
+                                       state.chargeLimits, 0, state.timing, Source::Tracked,
+                                       ratesForProfile(index)}, true, now);
             }
         }
         return false;
     }
+
+    uint32_t settingsRevision() const { return revision; }
 
     /// Return the live estimate. Never reset charge just because a phone opened the form.
     BatterySettings settings() const {
@@ -287,7 +292,7 @@ public:
             replacement.chargeLimits = request.chargeLimits;
             replacement.timing = request.timing;
             replacement.rates = rates;
-            return commit(replacement, false, now);
+            return commitSettings(replacement, false, now);
         }
         Source source = Source::Tracked;
         double fraction = request.chargePercent100 / 10000.0;
@@ -304,8 +309,8 @@ public:
             return false;
         }
         const double capacity = request.capacityMah / 1000.0;  // Convert the requested rating to Ah.
-        return commit({capacity, capacity * fraction, request.profile, reserve, criteria, request.limits,
-                       state.warning, request.chargeLimits, 0, request.timing, source, rates}, true, now);
+        return commitSettings({capacity, capacity * fraction, request.profile, reserve, criteria, request.limits,
+                               state.warning, request.chargeLimits, 0, request.timing, source, rates}, true, now);
     }
 
     /// The first measurement with a new calibration establishes a baseline.
@@ -604,6 +609,7 @@ private:
     static constexpr uint32_t profileCount = sizeof(profiles) / sizeof(profiles[0]);
     State state{0, 0, UINT8_MAX, 0, {}, defaultLimits, 0, defaultChargeLimits, 0,
                 defaultTiming, Source::Tracked, {}};
+    uint32_t revision = 0;
     Rates priorRates{};              ///< Previous factors until the first sample after an edit.
     int64_t rateChangeUs = -1;       ///< Time of the edit or -1 when no split is needed.
     double savedRemaining = 0.0;      ///< Last saved Ah, used to skip redundant flash writes.
@@ -676,6 +682,14 @@ private:
     uint32_t capacityMah() const {
         const double mah = round(state.capacity * 1000.0);  // Rounded rating before range checks.
         return mah >= 1 && mah <= UINT32_MAX ? static_cast<uint32_t>(mah) : 0;
+    }
+
+    /// Count successful USB and BLE edits, including explicit charge resets.
+    /// Automatic full detection and normal charge checkpoints bypass this path.
+    bool commitSettings(const State& replacement, bool newBaseline, int64_t now) {
+        if (!commit(replacement, newBaseline, now)) return false;
+        ++revision;
+        return true;
     }
 
     /// Save the complete record before changing live state or acknowledging a write.

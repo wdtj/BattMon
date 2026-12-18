@@ -879,6 +879,10 @@ internal class BattMonBluetooth(private val context: Context) :
                             }
                             reply.error(if (result == 0x9f) "phones_stale" else "phones_write", message, null)
                         }
+                        expected == SETTINGS && result == 0x9c -> reply.error(
+                            "settings_stale",
+                            "Battery settings changed on BattMon. Reload the latest settings before saving.", null
+                        )
                         !naming && result == 0x9d -> reply.error(
                             "initialization_rejected",
                             "Could not use rested voltage. Check that current is idle and the " +

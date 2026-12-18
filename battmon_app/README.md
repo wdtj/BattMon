@@ -168,10 +168,34 @@ pencil is missing on one phone, see
    starting method when changing battery profile or capacity.
 
 Presets belong to this app installation. Other phones can read the applied
-settings from the Feather. Presets with custom factors require version 7
+settings from the Feather. Presets with custom factors require version 7 or newer
 firmware. Presets with profile defaults remain usable on version 5 and 6
 monitors. Loading an older preset on a version 7 monitor fills in the
 defaults for the preset's profile. Review them before saving.
+
+### Edit settings from two phones
+
+Update both phones to BattMon 1.0.3 or newer before installing Feather
+firmware with version 8 battery settings. Earlier apps can still display
+readings but cannot edit the new settings.
+
+When one phone saves, the Feather sends a fresh report to both phones.
+An open **Battery settings** form checks for changes on each report and
+when the app returns to the foreground. If the form is untouched, it
+updates automatically. Normal changes in the charge estimate leave the
+form alone.
+
+If you have unsaved edits, **Settings changed on BattMon** appears and
+**Save to BattMon** is disabled. You can still use **Save as preset** to
+keep the battery parameters on this phone. Tap **Discard edits and reload**
+to see the latest settings, then make and save your changes. Review all
+fields before applying a preset because it can replace the other phone's
+changes.
+
+The Feather checks the settings revision before accepting each save, even
+when both phones save at once. Older firmware lacks this check. The app
+rereads older settings before writing, but simultaneous saves can still
+overlap on those monitors.
 
 ### Apply settings
 

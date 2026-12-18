@@ -9,11 +9,13 @@ internal object BatterySettingsPacket {
         4 -> bytes.size == 30
         5, 6 -> bytes.size == 34
         7 -> bytes.size == 38
+        8 -> bytes.size == 42 // v7 plus the Feather's four-byte settings revision.
         else -> false
     }
 
+    /** Presets are portable. Never save the revision from a connected monitor. */
     fun preset(bytes: ByteArray) =
-        valid(bytes) && bytes[8].toInt() == -1 && bytes[9].toInt() == -1
+        valid(bytes) && bytes[0].toInt() < 8 && bytes[8].toInt() == -1 && bytes[9].toInt() == -1
 }
 
 /** An Android connection error can occur before or after a cache refresh.

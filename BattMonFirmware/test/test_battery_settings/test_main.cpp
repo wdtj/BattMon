@@ -665,6 +665,7 @@ static void test_fast_poll_during_pending_detections() {
 #include "test_module_name.h"
 #include "test_initialization.h"
 #include "test_override.h"
+#include "test_shared_settings.h"
 #include "test_calibration.h"
 #include "test_estimate_sleep.h"
 #include "test_monitor_sleep.h"
@@ -696,6 +697,9 @@ void setup() {
     RUN_TEST(test_rested_voltage_lookup);
     runInitializationTests();
     runOverrideTests();
+    RUN_TEST(test_shared_settings_wire_format_and_legacy_rejection);
+    RUN_TEST(test_shared_settings_rejects_second_writer_until_reread);
+    RUN_TEST(test_shared_settings_revision_tracks_commits_only);
     runCalibrationTests();
     runEstimateSleepTests();
     runMonitorSleepTests();

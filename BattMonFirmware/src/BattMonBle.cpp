@@ -4,6 +4,7 @@
 
 #include "BattMonBle.h"
 #include "BatteryEstimate.h"
+#include "SharedSettings.h"
 #include "AlertJournal.h"
 #include "AlertProtocol.h"
 #include "ModuleName.h"
@@ -148,7 +149,7 @@ const esp_gatts_attr_db_t attributes[] = {
                           1, 1, &readWriteProperties}},
     {{ESP_GATT_RSP_BY_APP}, {sizeof(settingsUuid), settingsUuid,
                             ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
-                            sizeof(BatterySettings), 0, nullptr}},
+                            sizeof(SharedSettings), 0, nullptr}},
     {{ESP_GATT_AUTO_RSP}, {2, reinterpret_cast<uint8_t*>(&declarationUuid), ESP_GATT_PERM_READ,
                           1, 1, &readWriteProperties}},
     {{ESP_GATT_RSP_BY_APP}, {sizeof(alertsUuid), alertsUuid,
@@ -241,7 +242,7 @@ struct Request {
     Attribute attribute;
     uint16_t length;
     esp_bd_addr_t address;
-    uint8_t value[sizeof(BatterySettings)];
+    uint8_t value[sizeof(SharedSettings)];
     uint32_t session;
 };
 // Only the measurement loop owns this operation. GAP reports completion
@@ -258,7 +259,7 @@ Removal removal{};
 enum class Erase { Idle, Sent, Success, Failure };
 Erase eraseState = Erase::Idle;
 Address erasing{};
-static_assert(ModuleName::maxPacket <= sizeof(BatterySettings) && alertProtocol::frameSize <= sizeof(BatterySettings), "Increase request buffer");
+static_assert(ModuleName::maxPacket <= sizeof(SharedSettings) && alertProtocol::frameSize <= sizeof(SharedSettings), "Increase request buffer");
 
 // ATT transactions are serialized per connection, but two phones may read or
 // write concurrently. Move flash work out of the Bluedroid callback.
@@ -280,7 +281,7 @@ void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data,
     const uint16_t offset = write ? data.write.offset : data.read.offset;
     const size_t maximum = attribute == AlertsValue ? alertProtocol::frameSize :
                            attribute == PhonesValue ? (write ? Directory::commandBytes : Directory::maxBytes) :
-                           attribute == NameValue ? ModuleName::maxPacket : sizeof(BatterySettings);
+                           attribute == NameValue ? ModuleName::maxPacket : sizeof(SharedSettings);
     const uint16_t length = write ? data.write.len : 0;
     Peer* peer = findPeer(connection);
     esp_gatt_status_t status = ESP_GATT_OK;
@@ -293,9 +294,7 @@ void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data,
     } else if (offset > maximum || (write && offset != 0)) {
         status = ESP_GATT_INVALID_OFFSET;
     } else if (write && (length > maximum || !length ||
-               (attribute == SettingsValue
-                    ? !BatterySettings::validPacketSize(data.write.value[0], length)
-                    : attribute != NameValue && length != maximum))) {
+               (attribute != NameValue && attribute != SettingsValue && length != maximum))) {
         status = ESP_GATT_INVALID_ATTR_LEN;
     } else {
         Request request{interface, connection, transaction, offset, write, attribute, length, {}, {}, peer->session};
@@ -836,7 +835,7 @@ void begin(const BatteryEstimate& estimate) {
     // journal write, before the first new sample can clear that warning.
     bondsChanged = !refreshBonds();
     recordAlerts(estimate.lowChargeWarning(), estimate.voltageWarning());
-    BLEDevice::setMTU(64);  // Allow a complete v5 settings write in one request.
+    BLEDevice::setMTU(64);  // Allow a complete v8 settings write in one request.
     BLEDevice::setCustomGapHandler(handleGap);
 
     BLESecurity security;  ///< Pairing, passkey display, and key exchange configuration.
@@ -1064,7 +1063,12 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
             serveAlerts(request);
         } else if (request.write) {
             BatterySettings settings{};
-            memcpy(&settings, request.value, request.length);
+            // Reject stale and unversioned edits before sampling rested voltage
+            // or touching flash. USB and BLE writes share this single loop.
+            if (!SharedSettings::decode(request.value, request.length, estimate, settings)) {
+                reply(request, static_cast<esp_gatt_status_t>(0x9c));
+                return false;
+            }
             // Application ATT errors distinguish a rejected starting point from
             // a transport failure or a failed flash commit on the phone.
             double restedPercent = NAN;
@@ -1085,7 +1089,7 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
             reply(request, saved ? ESP_GATT_OK : ESP_GATT_ERR_UNLIKELY);
             return saved;
         } else {
-            const BatterySettings settings = estimate.settings();
+            const auto settings = SharedSettings::read(estimate);
             reply(request, ESP_GATT_OK, reinterpret_cast<const uint8_t*>(&settings), sizeof(settings));
         }
     }
