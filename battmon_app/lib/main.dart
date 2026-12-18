@@ -471,7 +471,7 @@ class _MonitorScreenState extends State<MonitorScreen>
       Text(statusText, style: text.titleLarge),
       if (connected && _nameSupported == false)
         const Text(
-          'Shared names unavailable. If you updated the Feather, reconnect or pair again.',
+          'Shared names unavailable on this connection. If the Feather was updated, reconnect. If the problem persists, pair this phone again.',
         ),
       if (_error != null) ...[
         const SizedBox(height: 8),
@@ -667,7 +667,7 @@ class _MonitorScreenState extends State<MonitorScreen>
                   ),
                   subtitle: Text(
                     connected && _alertSupport == false
-                        ? 'This monitor does not support missed alerts.'
+                        ? 'Missed alerts unavailable on this connection.'
                         : _notificationsEnabled!
                         ? 'Allowed in Android settings'
                         : 'Off in Android settings',

@@ -193,6 +193,37 @@ void main() {
     },
   );
 
+  testWidgets(
+    'A second phone picks up remote renames and resets without writing',
+    (tester) async {
+      final calls = <String>[];
+      final events = await _connected(tester, calls: calls);
+      events.success({'type': 'nameSupport', 'enabled': true});
+      events.success({
+        ..._paired,
+        'nicknames': {'AA': 'House battery'},
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('House battery'), findsOneWidget);
+      expect(find.text('BattMon-1234'), findsOneWidget);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      events.success({
+        ..._paired,
+        'nicknames': {'AA': 'Updated battery'},
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('House battery'), findsNothing);
+      expect(find.text('Updated battery'), findsOneWidget);
+      events.success({..._paired, 'nicknames': <String, String>{}});
+      await tester.pumpAndSettle();
+      expect(find.text('Updated battery'), findsNothing);
+      expect(find.text('BattMon-1234'), findsOneWidget);
+      expect(calls, isNot(contains('renameMonitor')));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('Connected monitors share a validated name and can reset it', (
     tester,
   ) async {
@@ -408,7 +439,7 @@ void main() {
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
     expect(
-      find.textContaining('does not support missed alerts'),
+      find.textContaining('Missed alerts unavailable on this connection.'),
       findsOneWidget,
     );
     await tester.pumpWidget(const SizedBox.shrink());

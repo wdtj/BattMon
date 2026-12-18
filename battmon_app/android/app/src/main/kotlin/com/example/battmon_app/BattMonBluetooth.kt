@@ -113,10 +113,12 @@ internal class BattMonBluetooth(private val context: Context) :
     /** Active or connecting GATT client, null between connection attempts. */
     private var connection: BluetoothGatt? = null
     private var negotiatedMtu: Int? = null
-    /** True only for the first attempt with an existing bond, until service discovery finishes. */
-    private var mayRetryConnection = false
+    /** Only an already paired peer is eligible for automatic recovery. */
+    private var bondedAttempt: ConnectionAttempt? = null
     /** Scheduled reconnect task, null unless waiting for the one-second retry delay. */
     private var pendingRetry: Runnable? = null
+    /** Wait for the old link to drop before invalidating its service cache. */
+    private var pendingRefresh: Runnable? = null
     /** Report characteristic discovered on this connection, null before discovery or after close. */
     private var report: BluetoothGattCharacteristic? = null
     /** True while Android must finish pairing before notifications can start. */
@@ -142,6 +144,7 @@ internal class BattMonBluetooth(private val context: Context) :
      * until readback. An alert read and its matching ACK likewise run together. */
     private enum class SyncAction { IDLE, READ_NAME, READ_ALERTS, ACK_ALERTS }
     private var nameCharacteristic: BluetoothGattCharacteristic? = null
+    private var serviceProbe: MonitorServices? = null
     private var nameDue = false
     private var nameReadable = false
     private var renameTarget: String? = null
@@ -625,16 +628,15 @@ internal class BattMonBluetooth(private val context: Context) :
         if (manager?.adapter?.isEnabled != true) return fail(BLUETOOTH_OFF)
         // Selected peer from the live bond list or the most recent nearby scan.
         val device = paired[address] ?: discovered[address] ?: return fail("Scan for BattMon first.")
-        openConnection(device, retry = false)
+        openConnection(device, ConnectionAttempt())
     }
 
-    /** Connect to [device]. A true [retry] consumes the single retry allowed for a bonded peer. */
-    private fun openConnection(device: BluetoothDevice, retry: Boolean) {
+    private fun openConnection(device: BluetoothDevice, attempt: ConnectionAttempt) {
         try {
             // Current bond status, rechecked in case the user forgot the device during the delay.
             val bonded = device.bondState == BluetoothDevice.BOND_BONDED
-            if (retry && !bonded) return fail("BattMon is no longer paired. Scan to pair again.")
-            mayRetryConnection = bonded && !retry
+            if (!attempt.initial && !bonded) return fail("BattMon is no longer paired. Scan to pair again.")
+            bondedAttempt = attempt.takeIf { bonded }
             status("connecting")
             connection = device.connectGatt(context, false, gattCallbacks, BluetoothDevice.TRANSPORT_LE)
             if (connection == null) return fail("Could not start the Bluetooth connection.")
@@ -651,17 +653,51 @@ internal class BattMonBluetooth(private val context: Context) :
 
     /** Retry the initial [gatt] client once if Android returns [result] 133 for a bonded peer. */
     private fun retryInitialConnection(gatt: BluetoothGatt, result: Int): Boolean {
-        if (!mayRetryConnection || result != GATT_ERROR) return false
+        if (report != null || result != GATT_ERROR) return false
+        val next = bondedAttempt?.afterGattError() ?: return false
+        reconnect(gatt, next)
+        return true
+    }
+
+    private fun reconnect(gatt: BluetoothGatt, next: ConnectionAttempt) {
         // Preserve the peer while discarding its failed GATT session.
         val device = gatt.device
         closeConnection()
         // Cancellable reconnect task scheduled one second after closing the first client.
         val retry = Runnable {
             pendingRetry = null
-            if (!closed && connection == null) openConnection(device, retry = true)
+            if (!closed && connection == null) openConnection(device, next)
         }
         pendingRetry = retry
         handler.postDelayed(retry, 1000)
+    }
+
+    private fun disconnectForRefresh(gatt: BluetoothGatt): Boolean {
+        val next = bondedAttempt?.afterRefresh() ?: return false
+        // Android has no public per-device cache reset. Keep this link if
+        // the optional method is unavailable.
+        val refresh = try {
+            BluetoothGatt::class.java.getMethod("refresh")
+        } catch (_: NoSuchMethodException) {
+            return false
+        } catch (_: SecurityException) {
+            return false
+        }
+        // Closing a live client can race the next connect and terminate it
+        // with status 22. Refresh the disconnected client before closing it.
+        val task = Runnable {
+            try {
+                refresh.invoke(gatt)
+            } catch (_: ReflectiveOperationException) {
+                // Reconnect with the available services even if the reset failed.
+            } catch (_: SecurityException) {
+                // Android may restrict access to refresh().
+            }
+            reconnect(gatt, next)
+        }
+        pendingRefresh = task
+        gatt.disconnect()
+        handler.postDelayed(task, 5000) // Fallback for a missing disconnect callback.
         return true
     }
 
@@ -671,7 +707,9 @@ internal class BattMonBluetooth(private val context: Context) :
         // Remove the exact retry task (`it`) so a manual disconnect cannot reopen the link.
         pendingRetry?.let { handler.removeCallbacks(it) }
         pendingRetry = null
-        mayRetryConnection = false
+        pendingRefresh?.let { handler.removeCallbacks(it) }
+        pendingRefresh = null
+        bondedAttempt = null
         permissionPending = false
         pendingAddress = null
         waitingForBond = false
@@ -680,6 +718,7 @@ internal class BattMonBluetooth(private val context: Context) :
         phoneList = null
         alerts = null
         nameCharacteristic = null
+        serviceProbe = null
         nameDue = false
         nameReadable = false
         syncAction = SyncAction.IDLE
@@ -714,6 +753,15 @@ internal class BattMonBluetooth(private val context: Context) :
         /** [gatt] reports the Android connection [state] and GATT status code [result]. */
         override fun onConnectionStateChange(gatt: BluetoothGatt, result: Int, state: Int) {
             withConnection(gatt) {
+                if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                    pendingRefresh?.let {
+                        // On the Galaxy S9+ this callback precedes the actual
+                        // link teardown by about a second. Let it settle first.
+                        handler.removeCallbacks(it)
+                        handler.postDelayed(it, 2000)
+                        return@withConnection
+                    }
+                }
                 if (retryInitialConnection(gatt, result)) return@withConnection
                 when {
                     result != BluetoothGatt.GATT_SUCCESS -> fail("Bluetooth connection ended (code $result).")
@@ -740,10 +788,13 @@ internal class BattMonBluetooth(private val context: Context) :
         override fun onServicesDiscovered(gatt: BluetoothGatt, result: Int) {
             withConnection(gatt) {
                 if (retryInitialConnection(gatt, result)) return@withConnection
-                mayRetryConnection = false
-                report = gatt.getService(SERVICE)?.getCharacteristic(REPORT)
-                nameCharacteristic = gatt.getService(SERVICE)?.getCharacteristic(NAME)
-                alerts = gatt.getService(SERVICE)?.getCharacteristic(ALERTS)
+                val service = gatt.getService(SERVICE)
+                report = service?.getCharacteristic(REPORT)
+                nameCharacteristic = service?.getCharacteristic(NAME)
+                alerts = service?.getCharacteristic(ALERTS)
+                serviceProbe = MonitorServices(
+                    nameCharacteristic != null, alerts != null, service?.getCharacteristic(PHONES) != null
+                ).takeIf { it.needsProbe(bondedAttempt) && service?.getCharacteristic(SETTINGS) != null }
                 if (alerts != null) {
                     val address = gatt.device.address
                     fun key(warning: Warning) = "received:$address:${warning.kind}"
@@ -774,9 +825,18 @@ internal class BattMonBluetooth(private val context: Context) :
                 // Initial reading source once the Feather has accepted the subscription.
                 val characteristic = report ?: return@withConnection
                 if (descriptor.uuid != CCCD || descriptor.characteristic.uuid != REPORT) return@withConnection
-                if (result != BluetoothGatt.GATT_SUCCESS || !gatt.readCharacteristic(characteristic)) {
+                if (result != BluetoothGatt.GATT_SUCCESS) {
                     fail("Could not subscribe to BattMon readings (code $result).")
+                    return@withConnection
                 }
+                // The Feather authorizes settings reads only after subscription.
+                // Keep the UI in connection setup until this optional read finishes.
+                val settings = gatt.getService(SERVICE)?.getCharacteristic(SETTINGS)
+                if (serviceProbe != null && settings != null && gatt.readCharacteristic(settings)) {
+                    return@withConnection
+                }
+                serviceProbe = null
+                if (!gatt.readCharacteristic(characteristic)) fail("Could not read BattMon.")
             }
         }
 
@@ -1102,6 +1162,14 @@ internal class BattMonBluetooth(private val context: Context) :
         // Snapshot the settings or report bytes before Android can reuse the characteristic.
         val reading = value?.copyOf()
         withConnection(gatt) {
+            val probe = serviceProbe
+            if (characteristic.uuid == SETTINGS && probe != null && settingsState == SettingsState.NOT_READY) {
+                serviceProbe = null
+                if (result == BluetoothGatt.GATT_SUCCESS && probe.missingFromCache(reading) &&
+                    disconnectForRefresh(gatt)) return@withConnection
+                if (report?.let { gatt.readCharacteristic(it) } != true) fail("Could not read BattMon.")
+                return@withConnection
+            }
             if (characteristic.uuid == ALERTS) {
                 if (syncAction == SyncAction.READ_ALERTS) receiveAlerts(gatt, reading, result)
                 return@withConnection
@@ -1149,7 +1217,7 @@ internal class BattMonBluetooth(private val context: Context) :
                 if (settingsState == SettingsState.NOT_READY) settingsState = SettingsState.READY
                 emit("status", "value" to "connected", "address" to gatt.device.address)
                 if (nameCharacteristic == null) {
-                    rememberName(gatt.device, "")
+                    // A missing characteristic is not a confirmed reset of the shared name.
                     emit("nameSupport", "enabled" to false)
                 }
                 showReport(reading)
@@ -1177,7 +1245,7 @@ internal class BattMonBluetooth(private val context: Context) :
     /**
      * Enables local report notifications and writes the server's CCCD.
      *
-     * The descriptor callback starts the initial report read after the server accepts the write.
+     * The descriptor callback starts the optional service check or the first report read.
      *
      * @param gatt active GATT client with the report characteristic discovered
      */

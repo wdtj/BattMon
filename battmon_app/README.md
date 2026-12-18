@@ -70,9 +70,8 @@ lost. These codes identify phones and do not grant access.
    failed, refresh the list before deciding whether to retry.
 
 Each paired phone can remove another phone. The app protects its own
-entry. If the monitor lacks this control, update its firmware and reconnect.
-If Android still has an older service list, forget the monitor in Bluetooth
-settings and pair again with the Feather nearby.
+entry. If the list is unavailable, check the firmware version and see
+[Missing features after a Feather update](#missing-features-after-a-feather-update).
 
 ### Clear all pairings without a phone
 
@@ -118,9 +117,21 @@ pending for delivery when the app returns to the foreground.
 On reconnect, check **Missed alerts** for warnings that have cleared.
 Dismiss clears the displayed receipts. Active warnings remain visible until
 recovery. A stale reading describes the last known state. Older firmware can
-still send readings, but needs an upgrade for missed alerts. If an upgraded
-Feather still appears to lack support, Android may have cached its previous
-Bluetooth services. Reconnect first and see the pairing instructions below.
+still send readings, but needs an upgrade for missed alerts.
+
+### Missing features after a Feather update
+
+Android can remember an older list of Bluetooth services for a paired
+Feather. A phone may show live readings while shared names, missed alerts
+or the paired phone list are unavailable. In **Settings**, disconnect and
+reconnect on the affected phone.
+
+BattMon 1.0.1 checks the Feather's battery settings format when these
+features are missing. If the format indicates the Feather supports them,
+the app tries to refresh Android's list and reconnect once. This keeps
+the pairing intact. If your phone cannot refresh the list and the features
+remain unavailable, forget just this Feather in that phone's Bluetooth
+settings and repeat the pairing steps at the top of this page.
 
 ## Battery settings
 
@@ -134,7 +145,9 @@ factory ID and shows custom names supported by its ASCII font.
 
 Other connected phones refresh the name with the next report. Offline
 phones show the last name they received until they reconnect. Renaming
-does not change the Bluetooth address or require pairing again.
+does not change the Bluetooth address or require pairing again. If the
+pencil is missing on one phone, see
+[Missing features after a Feather update](#missing-features-after-a-feather-update).
 
 ### Save and reuse a battery preset
 
@@ -161,10 +174,11 @@ Connect to the Feather and open **Settings → Battery settings**. The form read
 saved profile, rated capacity in Ah, reserve percentage and current charge
 estimate from the connected monitor.
 
-If readings work but settings are unavailable after a firmware upgrade, the
-phone may still be using the old Bluetooth service list. Check that the
-firmware supports settings. If it does, forget just this BattMon in Android
-Bluetooth settings and follow the pairing steps above.
+If readings work but settings are unavailable after a firmware upgrade,
+check that the firmware supports settings. The automatic service check
+requires access to battery settings. If reconnecting does not restore
+access, forget just this BattMon in Android Bluetooth settings and follow
+the pairing steps above.
 
 - Choose Flooded, AGM or LiFePO4. Changing profiles suggests a reserve of
   50% for Flooded and AGM or 20% for LiFePO4. You can edit it before saving.

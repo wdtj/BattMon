@@ -20,9 +20,7 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        // Android uses this package ID to identify the installed app across updates.
-        applicationId = "com.example.battmon_app"
+        applicationId = "io.github.wdtj.battmon"
         // For more information, see https://flutter.dev/to/review-gradle-config.
         // Oldest supported Android API level.
         minSdk = flutter.minSdkVersion
@@ -37,12 +35,27 @@ android {
         versionName = flutter.versionName
     }
 
-    buildTypes {
-        release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+    // Keep the private key and password out of the project. Other developers
+    // can still build debug APKs and unsigned releases without these files.
+    val signingDir = File(System.getProperty("user.home"), ".android/BattMon")
+    val releaseStore = signingDir.resolve("BattMon-release.p12")
+    val passwordFile = signingDir.resolve("keystore-password.txt")
+    if (releaseStore.isFile && passwordFile.isFile) {
+        val distribution = signingConfigs.create("distribution") {
+            storeFile = releaseStore
+            storeType = "PKCS12"
+            storePassword = passwordFile.readText().trim()
+            keyAlias = "battmon"
+            keyPassword = storePassword
         }
+        buildTypes.getByName("release").signingConfig = distribution
+    }
+}
+
+// Keep existing development installs and their phone-local presets intact.
+androidComponents {
+    onVariants { variant ->
+        if (variant.buildType != "release") variant.applicationId.set("com.example.battmon_app")
     }
 }
 
