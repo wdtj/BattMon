@@ -36,14 +36,14 @@ struct ChargeLimits {
 };
 constexpr ChargeLimits defaultChargeLimits{2000, 500};
 
-/// Settings characteristic v5. ESP32-S3 and the Android codec both use little endian.
-/// Profile 255 means unconfigured. A write with charge 0xffff preserves the estimate.
+/// Settings characteristic v6. ESP32-S3 and the Android codec both use little endian.
+/// The v5 layout is unchanged. Version 6 adds charge codes for battery initialization.
 struct __attribute__((packed)) BatterySettings {
-    uint8_t version;             ///< Settings format version. Version 2 includes full-charge detection.
+    uint8_t version;             ///< Settings format version.
     uint8_t profile;             ///< Index in profiles, or 255 before battery setup.
     uint32_t capacityMah;        ///< Rated capacity in mAh, or zero before setup.
     uint16_t reservePercent100;  ///< Runtime reserve in hundredths of a percent.
-    uint16_t chargePercent100;   ///< Charge in hundredths of a percent. Write 0xffff to keep it.
+    uint16_t chargePercent100;   ///< Charge in hundredths of a percent or a BatteryEstimate code.
     uint16_t chargedMillivolts;  ///< Minimum terminal voltage in mV for full-charge detection.
     uint32_t tailMilliamps;      ///< Exclusive upper limit on positive charging current in mA.
     uint16_t detectionSeconds;   ///< Required duration in seconds. Three zero limits disable detection.
@@ -56,6 +56,11 @@ static_assert(sizeof(BatterySettings) == 34, "Battery settings wire format chang
 /** @brief Tracks estimated battery charge and runtime to the configured profile reserve. */
 class BatteryEstimate {
 public:
+    static constexpr uint16_t keepCharge = 0xffff;     ///< Write to preserve the current baseline.
+    static constexpr uint16_t waitForFull = 0xfffe;    ///< Wait for a qualifying full charge.
+    static constexpr uint16_t restedCharge = 0xfffd;   ///< Write to initialize from rested voltage.
+    static constexpr uint16_t voltageFlag = 0x4000;    ///< Read-only flag on a voltage-based percent.
+
     /**
      * @brief Restores the last valid profile, capacity, and remaining charge from NVS.
      * @details A restored estimate is marked uncertain because current was unmeasured
@@ -72,6 +77,23 @@ public:
                 preferences.getBytes(key, &saved, sizeof(saved)) != sizeof(saved)) {
                 return;
             }
+        } else if (preferences.isKey("battery-est-v6")) {
+            // Before the source field, a configured bank always had an estimate.
+            struct PreviousTimingState {
+                double capacity, remaining;
+                uint32_t profile;
+                double reserve;
+                Criteria criteria;
+                VoltageLimits limits;
+                uint8_t warning;
+                ChargeLimits chargeLimits;
+                uint8_t lowCharge;
+                MonitorTiming timing;
+            } old{};
+            if (preferences.getBytesLength("battery-est-v6") != sizeof(old) ||
+                preferences.getBytes("battery-est-v6", &old, sizeof(old)) != sizeof(old)) return;
+            saved = {old.capacity, old.remaining, old.profile, old.reserve, old.criteria,
+                     old.limits, old.warning, old.chargeLimits, old.lowCharge, old.timing, Source::Tracked};
         } else if (preferences.isKey("battery-est-v5")) {
             // Read the exact old layout, including compiler padding, before
             // attaching defaults for the two new timing fields.
@@ -88,18 +110,19 @@ public:
             if (preferences.getBytesLength("battery-est-v5") != sizeof(old) ||
                 preferences.getBytes("battery-est-v5", &old, sizeof(old)) != sizeof(old)) return;
             saved = {old.capacity, old.remaining, old.profile, old.reserve, old.criteria,
-                     old.limits, old.warning, old.chargeLimits, old.lowCharge, defaultTiming};
+                     old.limits, old.warning, old.chargeLimits, old.lowCharge, defaultTiming, Source::Tracked};
         } else if (preferences.isKey("battery-est-v4")) {
             VoltageState old{};
             if (preferences.getBytesLength("battery-est-v4") != sizeof(old) ||
                 preferences.getBytes("battery-est-v4", &old, sizeof(old)) != sizeof(old)) return;
             saved = {old.capacity, old.remaining, old.profile, old.reserve, old.criteria,
-                     old.limits, old.warning, defaultChargeLimits, 0, defaultTiming};
+                     old.limits, old.warning, defaultChargeLimits, 0, defaultTiming, Source::Tracked};
         } else if (preferences.isKey("battery-est-v3")) {
             PreviousEstimate old{};
             if (preferences.getBytesLength("battery-est-v3") != sizeof(old) ||
                 preferences.getBytes("battery-est-v3", &old, sizeof(old)) != sizeof(old)) return;
-            saved = {old.capacity, old.remaining, old.profile, old.reserve, old.criteria, defaultLimits, 0, defaultChargeLimits, 0, defaultTiming};
+            saved = {old.capacity, old.remaining, old.profile, old.reserve, old.criteria,
+                     defaultLimits, 0, defaultChargeLimits, 0, defaultTiming, Source::Tracked};
         } else if (preferences.isKey("battery-est-v2")) {
             struct PreviousState {
                 double capacity;   ///< Rated amp-hours.
@@ -111,7 +134,8 @@ public:
                 preferences.getBytes("battery-est-v2", &old, sizeof(old)) != sizeof(old)) {
                 return;
             }
-            saved = {old.capacity, old.remaining, old.profile, old.reserve, {}, defaultLimits, 0, defaultChargeLimits, 0, defaultTiming};
+            saved = {old.capacity, old.remaining, old.profile, old.reserve, {},
+                     defaultLimits, 0, defaultChargeLimits, 0, defaultTiming, Source::Tracked};
         } else {
             // Older firmware used the selected profile's default reserve.
             struct LegacyState {
@@ -125,12 +149,20 @@ public:
                 legacy.profile >= profileCount) {
                 return;
             }
-            saved = {legacy.capacity, legacy.remaining, legacy.profile, profiles[legacy.profile].reserve, {}, defaultLimits, 0, defaultChargeLimits, 0, defaultTiming};
+            saved = {legacy.capacity, legacy.remaining, legacy.profile, profiles[legacy.profile].reserve,
+                     {}, defaultLimits, 0, defaultChargeLimits, 0, defaultTiming, Source::Tracked};
         }
         if (!saved.timing.valid() || !saved.limits.valid() || saved.warning > 2 ||
             !saved.chargeLimits.valid() || saved.lowCharge > 1) return;
-        if (saved.capacity == 0 && saved.profile == UINT8_MAX) {
+        if (saved.capacity == 0 && saved.profile == UINT8_MAX && saved.source == Source::Tracked) {
             state = saved;
+            return;
+        }
+        if (saved.source == Source::Pending) {
+            if (!saved.criteria.seconds || saved.remaining != 0 || saved.lowCharge) return;
+        } else if (saved.source == Source::Voltage) {
+            if (saved.profile > 1) return;
+        } else if (saved.source != Source::Tracked) {
             return;
         }
         if (saved.profile < profileCount && isfinite(saved.capacity) && saved.capacity > 0.0 &&
@@ -140,7 +172,7 @@ public:
             refreshLowCharge(state);
             warningDirty = saved.lowCharge != state.lowCharge;
             savedRemaining = saved.remaining;
-            uncertain = true;
+            uncertain = available();
             resetDetection();
         }
     }
@@ -162,13 +194,13 @@ public:
         for (uint32_t index = 0; index < profileCount; ++index) {
             if (strcmp(name, profiles[index].name) == 0) {
                 // Reuse the reserve fraction for the same profile, otherwise take its default.
-                const double reserve = available() && index == state.profile
+                const double reserve = configured() && index == state.profile
                                            ? state.reserve : profiles[index].reserve;
                 // Only a matching profile and capacity can reuse the saved full-charge limits.
                 const bool sameBattery = index == state.profile && capacity == state.capacity;
                 return commit({capacity, capacity * (percent / 100.0), index, reserve,
                                sameBattery ? state.criteria : Criteria{}, state.limits, state.warning,
-                               state.chargeLimits, 0, state.timing}, true, now);
+                               state.chargeLimits, 0, state.timing, Source::Tracked}, true, now);
             }
         }
         return false;
@@ -176,30 +208,34 @@ public:
 
     /// Return the live estimate. Never reset charge just because a phone opened the form.
     BatterySettings settings() const {
-        if (!available()) {
-            return {5, UINT8_MAX, 0, 0, UINT16_MAX, 0, 0, 0, state.limits, state.chargeLimits, state.timing};
+        if (!configured()) {
+            return {6, UINT8_MAX, 0, 0, keepCharge, 0, 0, 0, state.limits, state.chargeLimits, state.timing};
         }
-        return {5, static_cast<uint8_t>(state.profile), capacityMah(),
-                static_cast<uint16_t>(lround(state.reserve * 10000.0)),
-                static_cast<uint16_t>(lround(percent() * 100.0)),
+        uint16_t charge = pending() ? waitForFull : static_cast<uint16_t>(lround(percent() * 100.0));
+        if (voltageEstimate()) charge |= voltageFlag;
+        return {6, static_cast<uint8_t>(state.profile), capacityMah(),
+                static_cast<uint16_t>(lround(state.reserve * 10000.0)), charge,
                 state.criteria.millivolts, state.criteria.milliamps, state.criteria.seconds, state.limits, state.chargeLimits, state.timing};
     }
 
-    /// A profile or capacity change needs a new known starting charge. Reserve-only
-    /// edits keep the full precision of the live counter, its history and gap status.
+    /// A profile or capacity change needs an explicit starting method. Other
+    /// edits can keep the live counter, its source, history and gap status.
     /// @param request Settings packet received from the paired phone.
     /// @param now Monotonic time of the request in microseconds.
-    bool applySettings(const BatterySettings& request, int64_t now) {
+    /// @param restedPercent Percentage derived from a fresh, confirmed rested reading.
+    bool applySettings(const BatterySettings& request, int64_t now, double restedPercent = NAN) {
         // Full-charge limits decoded together so partial settings can be rejected.
         const Criteria criteria{request.chargedMillivolts, request.tailMilliamps, request.detectionSeconds};
-        if (request.version != 5 || !request.timing.valid() || !request.chargeLimits.valid() ||
-             !request.limits.valid() || !criteria.valid() || request.profile >= profileCount ||
+        if ((request.version != 5 && request.version != 6) ||
+            !request.timing.valid() || !request.chargeLimits.valid() ||
+            !request.limits.valid() || !criteria.valid() || request.profile >= profileCount ||
             request.capacityMah == 0 || request.reservePercent100 >= 10000) {
             return false;
         }
         const double reserve = request.reservePercent100 / 10000.0;  // Reserve as a fraction of capacity.
-        if (request.chargePercent100 == UINT16_MAX) {
-            if (!available() || request.profile != state.profile || request.capacityMah != capacityMah()) {
+        if (request.chargePercent100 == keepCharge) {
+            if (!configured() || request.profile != state.profile || request.capacityMah != capacityMah() ||
+                (pending() && !criteria.seconds)) {
                 return false;
             }
             if (reserve == state.reserve && criteria == state.criteria && request.limits == state.limits &&
@@ -214,13 +250,23 @@ public:
             replacement.timing = request.timing;
             return commit(replacement, false, now);
         }
-        if (request.chargePercent100 > 10000) {
+        Source source = Source::Tracked;
+        double fraction = request.chargePercent100 / 10000.0;
+        if (request.version == 6 && request.chargePercent100 == waitForFull) {
+            if (!criteria.seconds) return false;
+            source = Source::Pending;
+            fraction = 0;
+        } else if (request.version == 6 && request.chargePercent100 == restedCharge) {
+            if (request.profile > 1 || !isfinite(restedPercent) ||
+                restedPercent < 0 || restedPercent > 100) return false;
+            source = Source::Voltage;
+            fraction = restedPercent / 100.0;
+        } else if (request.chargePercent100 > 10000) {
             return false;
         }
         const double capacity = request.capacityMah / 1000.0;  // Convert the requested rating to Ah.
-        return commit({capacity, capacity * (request.chargePercent100 / 10000.0),
-                       request.profile, reserve, criteria, request.limits, state.warning,
-                       request.chargeLimits, 0, request.timing}, true, now);
+        return commit({capacity, capacity * fraction, request.profile, reserve, criteria, request.limits,
+                       state.warning, request.chargeLimits, 0, request.timing, source}, true, now);
     }
 
     /**
@@ -238,23 +284,24 @@ public:
      */
     void update(float previousCurrent, float current, int64_t elapsedUs, bool intervalValid,
                 float voltage, int64_t now) {
-        if (!available()) {
+        if (!configured()) {
             return;
         }
         if (now - elapsedUs < initializedAt) {
             intervalValid = false;
             elapsedUs = 0;
         }
-        if (intervalValid) {
+        // Waiting for full charge has no baseline to integrate or mark uncertain.
+        if (available() && intervalValid) {
             // Signed change in remaining Ah from trapezoidal integration over this interval.
             const double delta = (effectiveCurrent(previousCurrent) + effectiveCurrent(current)) *
                                  0.5 * elapsedUs / 3600000000.0;
             state.remaining = fmin(state.capacity, fmax(0.0, state.remaining + delta));
-        } else if (elapsedUs > 0 || !isfinite(current)) {
+        } else if (available() && (elapsedUs > 0 || !isfinite(current))) {
             uncertain = true;
         }
 
-        if (intervalValid && isfinite(voltage) &&
+        if (available() && intervalValid && isfinite(voltage) &&
             chargeDirection(current) == ChargeDirection::Discharging &&
             chargeDirection(previousCurrent) == ChargeDirection::Discharging) {
             const double discharge = -(current + previousCurrent) * 0.5;  // Positive mean discharge in amperes.
@@ -265,6 +312,7 @@ public:
         }
 
         detectFullCharge(voltage, current, intervalValid, now);
+        if (pending()) return;
         // Start immediately at the measured net current. Never carry a charging
         // rate across a gap, a new battery, an idle period or a discharge.
         if (isfinite(voltage) && chargeDirection(current) == ChargeDirection::Charging) {
@@ -277,13 +325,7 @@ public:
         if (intervalValid) refreshLowCharge(state);
         if (wasLow != state.lowCharge || warningDirty ||
             (now >= nextCheckpoint && state.remaining != savedRemaining)) {
-            nextCheckpoint = now + checkpointIntervalUs;
-            warningDirty = !save(state);
-            if (!warningDirty) {
-                savedRemaining = state.remaining;
-            } else {
-                Serial.println("Charge estimate checkpoint failed");
-            }
+            if (!checkpoint(now)) Serial.println("Charge estimate checkpoint failed");
         }
     }
 
@@ -322,29 +364,24 @@ public:
             pendingWarning = 0;
         }
         if (before != state.warning || (!available() && warningDirty)) {
-            warningDirty = !save(state);
-            if (warningDirty) Serial.println("Voltage warning checkpoint failed");
-            else savedRemaining = state.remaining;
+            if (!checkpoint(now)) Serial.println("Voltage warning checkpoint failed");
         }
     }
 
-    /** @return Whether a charge estimate has been initialized or restored. */
-    bool available() const { return state.capacity > 0.0; }
+    /// A configured bank can still be waiting for its first full charge.
+    bool configured() const { return state.capacity > 0.0; }
+    bool pending() const { return state.source == Source::Pending; }
+    bool voltageEstimate() const { return state.source == Source::Voltage; }
+    bool available() const { return configured() && !pending(); }
 
     /** @return Whether a restart or a missing sample has left an unmeasured gap. */
     bool hasGap() const { return uncertain; }
 
-    /**
-     * @return Estimated remaining battery charge in amp-hours.
-     * @pre An estimate is available.
-     */
-    double remainingAh() const { return state.remaining; }
+    /// Estimated remaining battery charge in amp-hours, or NaN without a baseline.
+    double remainingAh() const { return available() ? state.remaining : NAN; }
 
-    /**
-     * @return Estimated remaining charge as a percentage of rated capacity.
-     * @pre An estimate is available.
-     */
-    double percent() const { return state.remaining / state.capacity * 100.0; }
+    /// Estimated percentage of rated capacity, or NaN without a baseline.
+    double percent() const { return available() ? state.remaining / state.capacity * 100.0 : NAN; }
 
     /** @return Whether an available estimate is at or below the profile reserve. */
     bool reserveReached() const { return available() && state.remaining <= reserveAh(); }
@@ -408,6 +445,8 @@ private:
         VoltageLimits limits;
         uint8_t warning;
     };
+    // Stored in the checkpoint. Keep these values stable across firmware updates.
+    enum class Source : uint8_t { Tracked = 0, Pending = 1, Voltage = 2 };
     struct State {
         double capacity, remaining;
         uint32_t profile;
@@ -418,9 +457,60 @@ private:
         ChargeLimits chargeLimits;
         uint8_t lowCharge;
         MonitorTiming timing;
+        Source source;
+
+        // Compare the actual saved values, including sub-percent charge and
+        // warning latches. Compiler padding is not part of the comparison.
+        bool operator==(const State& other) const {
+            return capacity == other.capacity && remaining == other.remaining &&
+                   profile == other.profile && reserve == other.reserve &&
+                   criteria == other.criteria && limits == other.limits &&
+                   warning == other.warning && chargeLimits == other.chargeLimits &&
+                   lowCharge == other.lowCharge && timing == other.timing && source == other.source;
+        }
     };
+
+public:
+    /// Retained in the caller's checksummed RTC record only for intentional sleep.
+    /// Flash remains authoritative for the estimate, configuration and warnings.
+    struct SleepState {
+        State checkpoint;
+        double averageDischarge, averageCharge;
+        int64_t savedAtUs, initializedAt, qualifyingSinceUs, pendingSince;
+        uint8_t pendingWarning;
+        bool uncertain, synchronized;
+    };
+
+    /// A failed checkpoint must keep the monitor awake. An unchanged estimate
+    /// or bank still waiting for full charge does not need another flash write.
+    bool prepareSleep(SleepState& out, int64_t nowUs) {
+        if ((warningDirty || state.remaining != savedRemaining) && !checkpoint(nowUs)) {
+            return false;
+        }
+        out = {state, averageDischarge, averageCharge, nowUs, initializedAt,
+               qualifyingSinceUs, pendingSince, pendingWarning, uncertain, synchronized};
+        return true;
+    }
+
+    /// Call after restore(), using the same monotonic clock as update(). Leave
+    /// cold-start gap handling intact if RTC time or the NVS checkpoint disagrees.
+    bool resumeSleep(const SleepState& saved, int64_t nowUs) {
+        if (saved.savedAtUs > nowUs || warningDirty || !(saved.checkpoint == state)) return false;
+        averageDischarge = saved.averageDischarge;
+        averageCharge = saved.averageCharge;
+        initializedAt = saved.initializedAt;
+        qualifyingSinceUs = saved.qualifyingSinceUs;
+        pendingSince = saved.pendingSince;
+        pendingWarning = saved.pendingWarning;
+        uncertain = saved.uncertain;
+        synchronized = saved.synchronized;
+        nextCheckpoint = saved.savedAtUs + checkpointIntervalUs;
+        return true;
+    }
+
+private:
     /** @brief NVS key with the estimate record's format version. */
-    static constexpr char key[] = "battery-est-v6";
+    static constexpr char key[] = "battery-est-v7";
 
     /** @brief Minimum time in microseconds between periodic checkpoint attempts. */
     static constexpr int64_t checkpointIntervalUs = 5 * 60LL * 1000000;
@@ -436,18 +526,20 @@ private:
     };
     /** @brief Bound used to validate stored profile indices. */
     static constexpr uint32_t profileCount = sizeof(profiles) / sizeof(profiles[0]);
-    State state{0, 0, UINT8_MAX, 0, {}, defaultLimits, 0, defaultChargeLimits, 0, defaultTiming};                    ///< Live estimate and settings for this battery.
+    State state{0, 0, UINT8_MAX, 0, {}, defaultLimits, 0, defaultChargeLimits, 0,
+                defaultTiming, Source::Tracked};
     double savedRemaining = 0.0;      ///< Last saved Ah, used to skip redundant flash writes.
     double averageDischarge = NAN;    ///< Smoothed discharge in A, or NaN without sustained discharge.
     double averageCharge = NAN;       ///< Smoothed net input in A while charging.
-    int64_t nextCheckpoint = 0;       ///< Earliest next periodic save, in microseconds since boot.
-    int64_t initializedAt = 0;        ///< Time of the new charge baseline in microseconds since boot.
+    int64_t nextCheckpoint = 0;       ///< Earliest next periodic save, in monotonic microseconds.
+    int64_t initializedAt = 0;        ///< Time of the new charge baseline in monotonic microseconds.
     bool uncertain = false;           ///< Whether the estimate spans a gap in measured current.
     int64_t qualifyingSinceUs = -1;   ///< First qualifying sample time in microseconds, or −1 if inactive.
     static void refreshLowCharge(State& value) {
         const auto limits = value.chargeLimits;
         const int threshold = limits.low + (value.lowCharge ? limits.margin : 0);
-        value.lowCharge = value.remaining <= value.capacity * (threshold / 10000.0);
+        value.lowCharge = value.source != Source::Pending &&
+                          value.remaining <= value.capacity * (threshold / 10000.0);
     }
 
     uint8_t pendingWarning = 0;
@@ -465,7 +557,7 @@ private:
     /// @param voltage Terminal voltage in volts, or NaN when unavailable.
     /// @param current Measured net amps, including positive readings labeled Idle.
     /// @param continuous Whether the interval since the previous sample was valid.
-    /// @param now Sample time in microseconds since boot.
+    /// @param now Sample time in monotonic microseconds, including sleep.
     void detectFullCharge(float voltage, float current, bool continuous, int64_t now) {
         const auto& limits = state.criteria;  // Full-charge thresholds for the active battery.
         // Whether this sample meets both limits with detection enabled.
@@ -487,6 +579,7 @@ private:
         }
         State full = state;  // Candidate checkpoint at 100% with the same settings.
         full.remaining = full.capacity;
+        full.source = Source::Tracked;
         // Keep the gap flag on a write failure and retry only while still qualifying.
         if (commit(full, true, now)) {
             synchronized = true;
@@ -503,7 +596,7 @@ private:
 
     /// Save the complete record before changing live state or acknowledging a write.
     /// @param replacement Complete candidate estimate and settings to persist.
-    /// @param newBaseline True when charge is known and previous gaps and averages can be cleared.
+    /// @param newBaseline True when the previous estimate and its history must be discarded.
     /// @param now Monotonic time of the change in microseconds.
     bool commit(State replacement, bool newBaseline, int64_t now) {
         if (replacement.profile != state.profile || replacement.capacity != state.capacity ||
@@ -542,6 +635,15 @@ private:
         Preferences preferences;  // Writable handle for the single estimate record.
         return preferences.begin("battmon", false) &&
                preferences.putBytes(key, &value, sizeof(value)) == sizeof(value);
+    }
+
+    /// Persist live changes and retry on the next poll if the write failed.
+    bool checkpoint(int64_t nowUs) {
+        warningDirty = !save(state);
+        if (warningDirty) return false;
+        savedRemaining = state.remaining;
+        nextCheckpoint = nowUs + checkpointIntervalUs;
+        return true;
     }
 
     /** @return The configured reserve in amp-hours. */

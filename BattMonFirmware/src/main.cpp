@@ -7,17 +7,31 @@
 #include <Preferences.h>
 #include <Wire.h>
 #include <cstring>
+#include <type_traits>
+#include <driver/rtc_io.h>
 #include <esp32-hal-tinyusb.h>
+#include <esp_private/esp_clk.h>
+#include <esp_rom_crc.h>
+#include <esp_sleep.h>
 #include <esp_timer.h>
+#include <soc/rtc.h>
 
 #include "../../Common/BattMonAdc.h"
 #include "BatteryEstimate.h"
 #include "BattMonBle.h"
 #include "ChargeTime.h"
+#include "MonitorClock.h"
+#include "RestedVoltage.h"
 
 // C++11 requires storage for these constants declared in BatteryEstimate.h.
 constexpr char BatteryEstimate::key[];                          // Versioned NVS key.
 constexpr BatteryEstimate::Profile BatteryEstimate::profiles[];  // Battery profile table.
+
+static int64_t bootOffsetUs = 0;
+
+int64_t monitorTimeUs() {
+    return bootOffsetUs + esp_timer_get_time();
+}
 
 namespace {
 /// Minimum interval between net-charge checkpoint attempts in microseconds.
@@ -45,6 +59,8 @@ enum class Page { Home, Voltage, Current, Power, Charge, Runtime };
 Page page = Page::Home;
 /// Tracks whether the TFT is awake and its backlight is on.
 bool displayAwake = true;
+bool displayInitialized = false;
+bool refreshOnWake = false;
 /// Most recent display interaction or pairing update, in millis() units.
 uint32_t lastActivityMs = 0;
 /// Timestamp of the debounced Pair press, in millis() units.
@@ -64,11 +80,19 @@ struct Button {
     bool pressed = false;       ///< Stable state used for button actions.
     uint32_t lastChangeMs = 0;  ///< Uptime in ms at the last raw transition.
 
+    bool down() const { return digitalRead(pin) == pressedLevel; }
+
+    // A button held through boot must be released before it can act again.
+    void consumeWake() {
+        rawPressed = pressed = down();
+        lastChangeMs = millis();
+    }
+
     /// Updates the debounced button state.
     /// @param now Monotonic milliseconds from millis(), which may wrap.
     /// @return True once when the input settles into the pressed state.
     bool pressedNow(uint32_t now) {
-        const bool raw = digitalRead(pin) == pressedLevel;  // Instantaneous press before debounce.
+        const bool raw = down();
         if (raw != rawPressed) {
             rawPressed = raw;
             lastChangeMs = now;
@@ -169,7 +193,7 @@ struct ChargeCounter {
 
     /// Updates the counter and charge estimate, checkpointing changed totals to NVS.
     /// @param values Latest voltage and current readings. NaN current breaks integration.
-    /// @param now Sample timestamp in microseconds since boot from esp_timer_get_time().
+    /// @param now Monotonic sample timestamp including time asleep.
     /// @param missed True if a scheduled poll was missed.
     void sample(const Measurements& values, int64_t now, bool missed) {
         const float current = values.current;  // Signed amps at the end of this interval.
@@ -188,20 +212,62 @@ struct ChargeCounter {
         previousSampleUs = now;
         previousCurrent = current;
 
-        if (now >= nextCheckpointUs && netAmpHours != savedAmpHours) {
-            nextCheckpointUs = now + checkpointIntervalUs;
-            Preferences preferences;  // Writable handle for this net Ah checkpoint.
-            if (preferences.begin("battmon", false) &&
-                preferences.putDouble("net-ah-v1", netAmpHours) == sizeof(netAmpHours)) {
-                savedAmpHours = netAmpHours;
-            } else {
-                Serial.println("Net Ah checkpoint failed");
-            }
+        if (now >= nextCheckpointUs && !checkpoint(now)) {
+            Serial.println("Net Ah checkpoint failed");
         }
+    }
+
+    bool checkpoint(int64_t now) {
+        if (netAmpHours == savedAmpHours) return true;
+        nextCheckpointUs = now + checkpointIntervalUs;
+        Preferences preferences;
+        if (!preferences.begin("battmon", false) ||
+            preferences.putDouble("net-ah-v1", netAmpHours) != sizeof(netAmpHours)) return false;
+        savedAmpHours = netAmpHours;
+        return true;
     }
 };
 /// Net amp-hour counter shared by the sampling loop and display.
 ChargeCounter charge;
+PollSchedule polls;
+
+// Keep a byte image in RTC memory. Constructors for live C++ objects run
+// again on every wake and must not overwrite retained samples or deadlines.
+struct SleepSnapshot {
+    SleepClock clock;
+    PollSchedule schedule;
+    ChargeCounter counter;
+    CurrentCalibration calibration;
+    BatteryEstimate::SleepState battery;
+    Page lastPage;
+};
+static_assert(std::is_trivially_copyable<SleepSnapshot>::value, "RTC snapshot must be copyable");
+static_assert(RTC_CLK_CAL_FRACT == 19, "Check slow clock period units");
+constexpr uint32_t sleepFormat = 0x424d0001;
+RTC_DATA_ATTR uint8_t rtcImage[sizeof(SleepSnapshot)];
+RTC_DATA_ATTR uint32_t rtcChecksum;
+
+// Flash restoration always runs first. Only an intentional wake with a
+// matching checkpoint can bridge an interval without introducing a gap.
+bool resumeMonitor() {
+    if (esp_rom_crc32_le(sleepFormat, rtcImage, sizeof(rtcImage)) != rtcChecksum) return false;
+    SleepSnapshot saved;
+    memcpy(&saved, rtcImage, sizeof(saved));
+    int64_t now;
+    const uint64_t ticks = rtc_time_get();
+    const int64_t uptime = esp_timer_get_time();
+    if (!saved.clock.resume(ticks, now) || saved.schedule.missed(now) ||
+        saved.counter.previousSampleUs < 0 || saved.counter.previousSampleUs > saved.clock.entryUs ||
+        saved.counter.netAmpHours != charge.savedAmpHours ||
+        saved.calibration.zeroCounts != currentCalibration.zeroCounts ||
+        saved.calibration.countsPerAmp != currentCalibration.countsPerAmp ||
+        !estimate.resumeSleep(saved.battery, now)) return false;
+    bootOffsetUs = now - uptime;
+    polls = saved.schedule;
+    charge = saved.counter;
+    page = saved.lastPage;
+    return true;
+}
 
 /// Samples battery voltage, Hall current, and Hall supply using the ADS1115.
 /// @return Readings in engineering units. Current requires a valid Hall supply,
@@ -232,6 +298,12 @@ Measurements sampleMeasurements() {
         }
     }
     return values;
+}
+
+// The previous poll may be several minutes old. Check the battery at save time.
+double measureRestedPercent(uint8_t profile) {
+    const Measurements sample = sampleMeasurements();
+    return restedVoltage::percent(profile, sample.voltage, sample.current);
 }
 
 /// Writes a labeled value with two decimals and a newline.
@@ -281,7 +353,8 @@ void printNetCharge(Print& output) {
 /// @param output Text destination.
 void printEstimate(Print& output) {
     if (estimate.available()) {
-        output.printf("Est: %.1f%%%s\n", estimate.percent(), estimate.hasGap() ? " (gap)" : "");
+        output.printf("%s: %.1f%%%s\n", estimate.voltageEstimate() ? "Voltage estimate" : "Est",
+                      estimate.percent(), estimate.hasGap() ? " (gap)" : "");
     } else {
         output.println("Estimate pending");
     }
@@ -335,7 +408,7 @@ bool handleSerial() {
                     const float percent = strtof(percentText, &percentEnd);
                     if (capacityEnd != capacityText && *capacityEnd == '\0' &&
                         percentEnd != percentText && *percentEnd == '\0' &&
-                        estimate.initialize(profile, capacity, percent, esp_timer_get_time())) {
+                        estimate.initialize(profile, capacity, percent, monitorTimeUs())) {
                         Serial.println("Battery estimate saved");
                         printEstimate(Serial);
                         saved = true;
@@ -373,7 +446,8 @@ void publishReport(uint16_t pollSeconds) {
     battmonBle::publish(
         {latest.voltage, latest.current, latest.power, estimate.available() ? estimate.percent() : NAN,
          estimate.hoursToReserve(), estimate.hoursToFull(), estimate.available() ? estimate.hasGap() : charge.gap,
-         estimate.reserveReached(), estimate.lowChargeWarning(), estimate.voltageWarning(), pollSeconds},
+         estimate.reserveReached(), estimate.lowChargeWarning(), estimate.voltageWarning(), pollSeconds,
+         estimate.voltageEstimate()},
         chargeDirection(latest.current));
 }
 
@@ -412,14 +486,15 @@ void drawHomeRow(int y, const char* label, const char* value, uint16_t color = S
     const int labelWidth = cellWidth * strlen(label);  // Label width at scale 1 in pixels.
     const int valueWidth = cellWidth * strlen(value);  // Reading width at scale 1 in pixels.
     int size = 3;  // Largest reading scale to try before fitting the label.
-    while (size > 1 && labelWidth * 2 + valueWidth * size + 6 > right - margin) {
+    while (!isfinite(percent) && size > 1 && labelWidth * 2 + valueWidth * size + 6 > right - margin) {
         --size;
     }
     // Reserve enough width for "100.0%" even when fewer digits are shown.
     const bool bar = isfinite(percent);
     const int width = bar ? 114 : valueWidth * size;
     const int x = right - width;
-    const int labelSize = margin + labelWidth * 3 + 6 <= x ? 3 : 2;
+    int labelSize = 3;
+    while (labelSize > 1 && margin + labelWidth * labelSize + 6 > x) --labelSize;
     screen.setTextSize(labelSize);
     screen.setTextColor(color);
     screen.setCursor(margin, y - cellHeight * labelSize / 2);
@@ -459,7 +534,17 @@ void drawHome() {
         const double percent = estimate.percent();
         snprintf(text, sizeof(text), "%.1f%%", percent);
         const bool gap = estimate.hasGap();  // Selects the warning label and color.
-        if (estimate.lowChargeWarning()) {
+        if (estimate.voltageEstimate()) {
+            const bool low = estimate.lowChargeWarning();
+            const uint16_t color = low ? ST77XX_RED : gap ? ST77XX_YELLOW : ST77XX_CYAN;
+            drawHomeRow(41, "Voltage estimate", text, color, percent);
+            if (low || gap) {
+                screen.setTextSize(1);
+                screen.setTextColor(color);
+                screen.setCursor(margin, 47);
+                screen.print(low ? (gap ? "LOW (gap)" : "LOW") : "Unmeasured gap");
+            }
+        } else if (estimate.lowChargeWarning()) {
             drawHomeRow(41, gap ? "LOW (gap)" : "LOW Est", text, ST77XX_RED, percent);
         } else {
             drawHomeRow(41, gap ? "Est (gap)" : "Est", text, gap ? ST77XX_YELLOW : ST77XX_CYAN, percent);
@@ -512,12 +597,12 @@ void drawPage() {
             drawDetail("Power", " W", latest.power, true);
             break;
         case Page::Charge:
-            drawCentered("Est. left", 15, 3, ST77XX_CYAN);
+            drawCentered(estimate.voltageEstimate() ? "Voltage estimate" : "Est. left", 15, 3, ST77XX_CYAN);
             if (estimate.available()) {
                 snprintf(text, sizeof(text), "%.2f Ah", estimate.remainingAh());
                 drawCentered(text, 51, 4);
             } else {
-                drawCentered("Pending", 51, 3);
+                drawCentered("Estimate pending", 51, 3);
             }
             snprintf(text, sizeof(text), "Net: %+.3f Ah", charge.netAmpHours);
             drawCentered(text, 89, 3);
@@ -565,6 +650,21 @@ void drawScreen() {
     tft.drawRGBBitmap(0, 0, screen.getBuffer(), screen.width(), screen.height());
 }
 
+// On timer wakes the panel stays dark and uninitialized until a local press.
+void wakeDisplay() {
+    if (!displayInitialized) {
+        tft.init(135, 240);
+        tft.setRotation(3);
+        screen.setTextWrap(false);
+        displayInitialized = true;
+    } else {
+        tft.sendCommand(ST77XX_SLPOUT);
+        delay(120);
+    }
+    displayAwake = true;
+    lastActivityMs = millis();
+}
+
 /// Handles button events, pairing display updates, and the TFT inactivity timer.
 /// @param now Monotonic milliseconds from millis().
 /// @param redraw Whether fresh readings or settings require a redraw when awake.
@@ -576,11 +676,9 @@ void updateDisplay(uint32_t now, bool redraw) {
     if (homePressed || nextPressed || pairPressed) {
         lastActivityMs = now;
         if (!displayAwake) {
-            tft.sendCommand(ST77XX_SLPOUT);
-            delay(120);
+            wakeDisplay();
             drawScreen();
             digitalWrite(TFT_BACKLITE, HIGH);
-            displayAwake = true;
             return;
         }
         if (homePressed) {
@@ -625,12 +723,89 @@ void updateDisplay(uint32_t now, bool redraw) {
         displayAwake = false;
     } else if (displayAwake && redraw) {
         drawScreen();
+        digitalWrite(TFT_BACKLITE, HIGH);
     }
+}
+
+bool buttonsIdle() {
+    return !homeButton.pressed && !nextButton.pressed && !pairButton.pressed &&
+           !homeButton.down() && !nextButton.down() && !pairButton.down();
+}
+
+// D0 is active low. D1 and D2 share the active-high EXT1 wake source.
+// EXT0 keeps the RTC peripheral domain powered, including all three pulls.
+bool armButtons() {
+    return rtc_gpio_pullup_en(GPIO_NUM_0) == ESP_OK &&
+           rtc_gpio_pulldown_en(GPIO_NUM_1) == ESP_OK &&
+           rtc_gpio_pulldown_en(GPIO_NUM_2) == ESP_OK &&
+           esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0) == ESP_OK &&
+           esp_sleep_enable_ext1_wakeup((1ULL << 1) | (1ULL << 2), ESP_EXT1_WAKEUP_ANY_HIGH) == ESP_OK;
+}
+
+void sleepBetweenPolls() {
+    static int64_t retryAtUs = 0;
+    if (displayAwake || !buttonsIdle()) return;
+    const int64_t now = monitorTimeUs();
+    // Avoid dismantling Bluetooth for a fraction of a second.
+    constexpr int64_t minimumSleepUs = 1000000;
+    if (now < retryAtUs || polls.remainingUs(now) < minimumSleepUs || !battmonBle::canSleep()) return;
+    retryAtUs = now + 5000000;
+    SleepSnapshot saved{};
+    saved.clock.periodQ19 = esp_clk_slowclk_cal_get();
+    if (!saved.clock.periodQ19 || !armButtons() ||
+        !estimate.prepareSleep(saved.battery, now) || !charge.checkpoint(now)) {
+        Serial.println("Sleep preparation failed. Staying awake.");
+        return;
+    }
+    if (!battmonBle::pauseForSleep()) return;
+    const int64_t remaining = polls.remainingUs(monitorTimeUs());
+    if (!buttonsIdle() || remaining < minimumSleepUs ||
+        esp_sleep_enable_timer_wakeup(remaining) != ESP_OK) {
+        battmonBle::cancelSleep();
+        return;
+    }
+    if (!battmonBle::shutdownForSleep()) return;
+
+    // Radio is off. From here, the only exit is a timer or button wake.
+    digitalWrite(TFT_I2C_POWER, LOW);
+    saved.schedule = polls;
+    saved.counter = charge;
+    saved.calibration = currentCalibration;
+    saved.lastPage = page;
+    saved.clock.entryTicks = rtc_time_get();
+    saved.clock.entryUs = monitorTimeUs();
+    memcpy(rtcImage, &saved, sizeof(saved));
+    rtcChecksum = esp_rom_crc32_le(sleepFormat, rtcImage, sizeof(rtcImage));
+    // Deduct shutdown latency from the timer armed above.
+    const int64_t left = polls.remainingUs(monitorTimeUs());
+    esp_sleep_enable_timer_wakeup(left > 0 ? left : 1);
+    esp_deep_sleep_start();
 }
 }  // namespace
 
 /// Restores persisted state and initializes USB, the display, the ADC bus, and BLE.
 void setup() {
+    pinMode(TFT_BACKLITE, OUTPUT);
+    digitalWrite(TFT_BACKLITE, LOW);
+    digitalWrite(NEOPIXEL_POWER, LOW);
+    const auto cause = esp_sleep_get_wakeup_cause();
+    const bool buttonWake = cause == ESP_SLEEP_WAKEUP_EXT0 || cause == ESP_SLEEP_WAKEUP_EXT1;
+    const bool deepWake = esp_reset_reason() == ESP_RST_DEEPSLEEP &&
+                          (cause == ESP_SLEEP_WAKEUP_TIMER || buttonWake);
+    if (deepWake) {
+        rtc_gpio_deinit(GPIO_NUM_0);
+        rtc_gpio_deinit(GPIO_NUM_1);
+        rtc_gpio_deinit(GPIO_NUM_2);
+    }
+    pinMode(homeButton.pin, INPUT_PULLUP);
+    pinMode(nextButton.pin, INPUT_PULLDOWN);
+    pinMode(pairButton.pin, INPUT_PULLDOWN);
+    if (deepWake) {
+        homeButton.consumeWake();
+        nextButton.consumeWake();
+        pairButton.consumeWake();
+    }
+    displayAwake = !deepWake || buttonWake || !buttonsIdle();
     // Ignore DTR/RTS reset sequences from serial monitors. Keep the upload touch.
     Serial.enableReboot(false);
     // The USB callback passes the new serial line settings in data.
@@ -647,19 +822,17 @@ void setup() {
     charge.restore();
     estimate.restore();
 
-    pinMode(homeButton.pin, INPUT_PULLUP);
-    pinMode(nextButton.pin, INPUT_PULLDOWN);
-    pinMode(pairButton.pin, INPUT_PULLDOWN);
+    if (deepWake && resumeMonitor()) {
+        // Refresh on an early button wake without postponing the regular poll.
+        refreshOnWake = displayAwake;
+    }
+    rtcChecksum = 0;
 
     pinMode(TFT_I2C_POWER, OUTPUT);
     digitalWrite(TFT_I2C_POWER, HIGH);
     delay(10);
 
-    pinMode(TFT_BACKLITE, OUTPUT);
-    digitalWrite(TFT_BACKLITE, HIGH);
-    tft.init(135, 240);
-    tft.setRotation(3);
-    screen.setTextWrap(false);
+    if (displayAwake) wakeDisplay();
 
     busReady = Wire.begin(SDA, SCL, 100000);
     Wire.setTimeOut(20);
@@ -673,12 +846,13 @@ void loop() {
     battmonBle::update();
     const bool serialChanged = handleSerial();  // A USB command saved a new estimate.
     // A successful BLE or USB change requests an immediate sample.
-    const bool settingsChanged = battmonBle::processRequests(estimate) || serialChanged;
+    const bool settingsChanged = battmonBle::processRequests(estimate, measureRestedPercent) || serialChanged;
 
-    static PollSchedule polls;
-    const int64_t now = esp_timer_get_time();  // Monotonic poll time in µs since boot.
+    const int64_t now = monitorTimeUs();
     const bool sampleDue = polls.due(now);
-    if (sampleDue || settingsChanged) {
+    const bool sampleNow = sampleDue || settingsChanged || refreshOnWake;
+    if (sampleNow) {
+        refreshOnWake = false;
         // A new estimate needs a current baseline before the next regular poll.
         latest = sampleMeasurements();
         charge.sample(latest, now, polls.missed(now));
@@ -696,6 +870,7 @@ void loop() {
         }
         publishReport(pollSeconds);
     }
-    updateDisplay(millis(), sampleDue || settingsChanged);
+    updateDisplay(millis(), sampleNow);
+    sleepBetweenPolls();
     delay(2);
 }

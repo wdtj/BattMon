@@ -438,10 +438,40 @@ void main() {
       expect(find.text('0.0 %'), findsOneWidget);
       await charge(null);
       expect(fill, findsNothing);
-      expect(find.text('Pending'), findsOneWidget);
+      expect(find.text('Estimate pending'), findsOneWidget);
+      expect(find.textContaining('unmeasured gap'), findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('Rested charge keeps its source label until synchronization', (
+    tester,
+  ) async {
+    final events = await _connected(tester);
+    final frame = _dischargeFrame();
+    frame[2] |= 0x80;
+    frame[3] = 1;
+    events.success({'type': 'report', 'value': frame});
+    await tester.pumpAndSettle();
+    expect(find.text('Voltage estimate'), findsOneWidget);
+    expect(find.text('Discharging'), findsOneWidget);
+    expect(find.text('98.7 %'), findsOneWidget);
+    expect(find.text('Low battery voltage'), findsOneWidget);
+    expect(BattMonReport.decode(frame)!.runtime, 7.22);
+
+    final full = ByteData.sublistView(frame)
+      ..setUint8(1, 0x0f)
+      ..setUint8(2, ChargeDirection.charging.index)
+      ..setUint8(3, 0)
+      ..setUint16(12, 10000, Endian.little)
+      ..setUint32(14, 0x80000000, Endian.little);
+    events.success({'type': 'report', 'value': full.buffer.asUint8List()});
+    await tester.pumpAndSettle();
+    expect(find.text('Voltage estimate'), findsNothing);
+    expect(find.text('Estimated charge'), findsOneWidget);
+    expect(find.text('100.0 %'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('Large readings fit a narrow screen with scaled text', (
     tester,

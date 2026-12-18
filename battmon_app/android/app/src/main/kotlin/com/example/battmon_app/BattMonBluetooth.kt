@@ -80,7 +80,7 @@ internal class BattMonBluetooth(private val context: Context) :
             2 -> bytes.size == 18
             3 -> bytes.size == 26
             4 -> bytes.size == 30
-            5 -> bytes.size == 34
+            5, 6 -> bytes.size == 34
             else -> false
         }
 
@@ -183,7 +183,8 @@ internal class BattMonBluetooth(private val context: Context) :
     }
     /** Allows 60 seconds per connection attempt through receipt of the initial report. */
     private val connectionTimeout = Runnable {
-        fail("Connection timed out. Hold D2 on the Feather for three seconds to open pairing, then try again.")
+        fail("Connection timed out. Wake the Feather with a button and try again. " +
+            "For first-time pairing, hold D2 for three seconds after waking it.")
     }
 
     /** Updates saved monitors independently of any active GATT session or scan. */
@@ -706,7 +707,7 @@ internal class BattMonBluetooth(private val context: Context) :
             }
         }
 
-        // Version 5 needs 34 payload bytes in a single acknowledged write.
+        // Versions 5 and 6 need 34 payload bytes in a single acknowledged write.
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             withConnection(gatt) {
                 if (report == null && !gatt.discoverServices()) fail("Could not discover the BattMon service.")
@@ -784,8 +785,22 @@ internal class BattMonBluetooth(private val context: Context) :
                     return@withConnection
                 }
                 if (result != BluetoothGatt.GATT_SUCCESS) {
-                    val field = if (naming) "Monitor name" else "Settings"
-                    finishSettings()?.error("settings_write", "$field write failed (code $result).", null)
+                    val reply = finishSettings() ?: return@withConnection
+                    when {
+                        !naming && result == 0x9d -> reply.error(
+                            "initialization_rejected",
+                            "Could not use rested voltage. Check that current is idle and the " +
+                                "voltage is within the selected battery’s range.", null
+                        )
+                        !naming && result == 0x9e -> reply.error(
+                            "initialization_rejected",
+                            "Enable automatic full-charge detection or choose another starting charge.", null
+                        )
+                        else -> {
+                            val field = if (naming) "Monitor name" else "Settings"
+                            reply.error("settings_write", "$field write failed (code $result).", null)
+                        }
+                    }
                 } else {
                     settingsState = SettingsState.VERIFYING
                     startSettingsOperation(gatt, characteristic, null)

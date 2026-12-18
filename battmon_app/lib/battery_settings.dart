@@ -14,6 +14,13 @@ const _unconfigured = 0xff;
 /// Charge sentinel for an unknown initial value or a write preserving charge.
 const _keepCharge = 0xffff;
 
+/// Settings v6 uses spare charge values without growing the packet.
+const _waitForFull = 0xfffe;
+const _restedVoltage = 0xfffd; // Write only. The Feather takes a fresh sample.
+const _voltageFlag = 0x4000; // Read only. The low bits hold the running charge.
+
+enum _Start { keep, known, wait, voltage }
+
 /// Full charge requires at least `voltageMv` millivolts and positive current
 /// below `tailMa` milliamps for the entire duration in `seconds`.
 typedef _Criteria = ({int voltageMv, int tailMa, int seconds});
@@ -48,6 +55,7 @@ class _Settings {
   /// Keep [profile], [capacity], [reserve], [charge], and [criteria] in the
   /// same units and order used in the settings characteristic.
   const _Settings(
+    this.version,
     this.profile,
     this.capacity,
     this.reserve,
@@ -58,6 +66,8 @@ class _Settings {
     this.timing,
   );
 
+  final int version;
+
   /// Firmware battery profile index, or [_unconfigured] on first use.
   final int profile;
 
@@ -67,8 +77,11 @@ class _Settings {
   /// Reserve threshold in hundredths of a percent of rated capacity.
   final int reserve;
 
-  /// Starting or reported charge in hundredths of a percent, or [_keepCharge].
+  /// Starting or reported charge in hundredths of a percent, or a command.
   final int charge;
+
+  bool get voltageEstimate =>
+      charge >= _voltageFlag && charge <= _voltageFlag + 10000;
 
   /// Full-charge detection limits for the selected battery.
   /// Version 1 lacks this field. Version 2 uses three zeros when disabled.
@@ -77,7 +90,7 @@ class _Settings {
   final _ChargeLimits? chargeLimits;
   final _Timing? timing;
 
-  static const _lengths = [0, 10, 18, 26, 30, 34];
+  static const _lengths = [0, 10, 18, 26, 30, 34, 34];
 
   /// Validate [bytes] read from the settings characteristic.
   static _Settings? decode(Uint8List? bytes, {bool preset = false}) {
@@ -134,6 +147,7 @@ class _Settings {
     }
     // Combined values to check for a valid profile or an empty configuration.
     final settings = _Settings(
+      version,
       bytes[1],
       data.getUint32(2, Endian.little),
       data.getUint16(6, Endian.little),
@@ -152,29 +166,34 @@ class _Settings {
       }
     } else if (settings.profile >= _profiles.length ||
         settings.capacity == 0 ||
-        settings.reserve >= 10000 ||
-        (preset ? settings.charge != _keepCharge : settings.charge > 10000)) {
+        settings.reserve >= 10000) {
+      return null;
+    } else if (preset) {
+      if (settings.charge != _keepCharge) return null;
+    } else if (settings.charge > 10000 &&
+        !(version >= 6 &&
+            ((settings.charge == _waitForFull && criteria != _off) ||
+                (settings.voltageEstimate && settings.profile != 2)))) {
       return null;
     }
     return settings;
   }
 
+  /// Allow charge to drift between write and readback, but verify a requested
+  /// reset actually changed the estimate's source.
+  bool confirmsCharge(int requested) => switch (requested) {
+    _keepCharge => true,
+    _waitForFull => charge == _waitForFull,
+    _restedVoltage => voltageEstimate,
+    _ => charge <= 10000,
+  };
+
   Uint8List encode() {
-    // The presence of limits determines which protocol version to write.
     final limits = criteria;
     // Little-endian buffer sized to the selected settings version.
     final a = alerts;
     final c = chargeLimits;
     final t = timing;
-    final version = t != null
-        ? 5
-        : c != null
-        ? 4
-        : a != null
-        ? 3
-        : limits != null
-        ? 2
-        : 1;
     final data = ByteData(_lengths[version])
       ..setUint8(0, version)
       ..setUint8(1, profile)
@@ -251,8 +270,12 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
   /// Charge percentage at which estimated runtime ends.
   final _reserve = TextEditingController();
 
-  /// Starting charge in percent, blank to retain the current estimate.
+  /// Known starting charge in percent.
   final _charge = TextEditingController();
+  final _startSection = GlobalKey();
+  _Start _start = _Start.keep;
+  bool _restConfirmed = false;
+  String? _startError;
 
   /// Minimum voltage in volts for full-charge detection.
   final _voltage = TextEditingController();
@@ -321,15 +344,33 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
   /// Capacity in integer milliamp-hours, null for invalid input.
   int? get _capacityMah => _parse(_capacity.text, 3, 1, 0xffffffff);
 
+  bool get _sameBattery =>
+      _profile == _saved!.profile && _capacityMah == _saved!.capacity;
+
+  bool get _waiting =>
+      _start == _Start.wait ||
+      (_start == _Start.keep && _saved!.charge == _waitForFull);
+
+  /// Initial charge and rest confirmation apply only to one battery.
+  void _resetStart() {
+    _start = _sameBattery ? _Start.keep : _Start.known;
+    _charge.clear();
+    _restConfirmed = false;
+    _startError = null;
+  }
+
+  /// Starting charge is several screens above the save button.
+  void _showStartSection() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final section = _startSection.currentContext;
+      if (section != null) Scrollable.ensureVisible(section);
+    });
+  }
+
   /// Never carry saved thresholds over to a different battery.
   void _resetCriteria() {
-    // Configuration read before editing the profile or capacity.
-    final saved = _saved!;
-    // Retain detection limits only when editing the same battery.
-    final limits = _profile == saved.profile && _capacityMah == saved.capacity
-        ? saved.criteria
-        : null;
-    _fillCriteria(limits);
+    if (_saved!.version >= 6) _resetStart();
+    _fillCriteria(_sameBattery ? _saved!.criteria : null);
   }
 
   void _fillCriteria(_Criteria? limits) {
@@ -346,25 +387,21 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     _duration.text = limits.seconds.toString();
   }
 
-  /// Apply the [enabled] switch state and seed an empty form on first use.
-  void _toggleAutomatic(bool enabled) {
-    // Valid rated capacity in mAh for the suggested tail current.
+  /// Suggest the tail current at 4 A per 100 Ah and require a user-supplied
+  /// charged voltage. Do not replace limits already entered for this bank.
+  void _seedCriteria() {
     final capacity = _capacityMah;
-    if (capacity == null) return;
-    setState(() {
-      _automatic = enabled;
-      if (enabled &&
-          _duration.text.isEmpty &&
-          _tail.text.isEmpty &&
-          _voltage.text.isEmpty) {
-        // Suggested tail current in mA at 4 A per 100 Ah of capacity.
-        final suggestedMa = (capacity * 0.04).round();
-        if (suggestedMa >= 1 && suggestedMa <= 100000) {
-          _tail.text = _decimal(suggestedMa / 1000);
-        }
-        _duration.text = '180';
-      }
-    });
+    if (capacity == null ||
+        _duration.text.isNotEmpty ||
+        _tail.text.isNotEmpty ||
+        _voltage.text.isNotEmpty) {
+      return;
+    }
+    final suggestedMa = (capacity * 0.04).round();
+    if (suggestedMa >= 1 && suggestedMa <= 100000) {
+      _tail.text = _decimal(suggestedMa / 1000);
+    }
+    _duration.text = '180';
   }
 
   Future<void> _load() async {
@@ -399,8 +436,8 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     }
   }
 
-  // The live _saved snapshot remains the basis for deciding whether a
-  // starting charge is required, even after loading a different preset.
+  // A preset supplies battery parameters only. Decide whether to keep the
+  // estimate by comparing them with the connected module's actual settings.
   void _fill(_Settings saved) {
     _showErrors = false;
     final configured = saved.profile != _unconfigured;
@@ -408,7 +445,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     _profile = configured ? saved.profile : null;
     _capacity.text = configured ? _decimal(saved.capacity / 1000) : '';
     _reserve.text = configured ? _decimal(saved.reserve / 100) : '';
-    _charge.clear();
+    _resetStart();
     final timing = saved.timing;
     if (timing != null) {
       _maxPoll.text = timing.maxPollSeconds.toString();
@@ -427,6 +464,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
       _persistence.text = a.seconds.toString();
     }
     _fillCriteria(saved.criteria);
+    if (_waiting) _seedCriteria();
   }
 
   Future<void> _loadPreset() async {
@@ -434,7 +472,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     if (!mounted || selected == null) return;
     final (:name, :settings) = selected;
     final live = _saved!;
-    if (settings.encode().first > live.encode().first) {
+    if (settings.version > live.version) {
       _presetMessage(
         context,
         'Update this monitor to use all settings in this preset.',
@@ -445,6 +483,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
       _presetName = name;
       _fill(
         _Settings(
+          live.version,
           settings.profile,
           settings.capacity,
           settings.reserve,
@@ -487,6 +526,8 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
       final applied = _Settings.decode(bytes);
       // Charge can drift between the write and the confirmation read.
       if (applied != null &&
+          applied.version == requested.version &&
+          applied.confirmsCharge(requested.charge) &&
           applied.profile == requested.profile &&
           applied.capacity == requested.capacity &&
           applied.reserve == requested.reserve &&
@@ -500,6 +541,15 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     } on PlatformException catch (error) {
       // A timeout error requires reconnection before the next settings request.
       if (_handleTimeout(error)) return;
+      if (error.code == 'initialization_rejected' && mounted) {
+        setState(() {
+          _saving = false;
+          _restConfirmed = false;
+          _startError = error.message ?? 'Starting charge rejected.';
+        });
+        _showStartSection();
+        return;
+      }
       // A failed readback can follow a successful write. Never replay it.
     } on MissingPluginException {
       // The platform lost its connection to the app.
@@ -560,17 +610,26 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     final capacity = _capacityMah;
     // Reserve in hundredths of a percent, strictly below full charge.
     final reserve = _parse(_reserve.text, 2, 0, 9999);
-    // Changing profile or capacity requires a fresh charge estimate.
-    final needsCharge = profile != saved.profile || capacity != saved.capacity;
-    // Starting charge in hundredths of a percent, or the keep-charge sentinel.
-    final charge = !needsCharge && _charge.text.trim().isEmpty
-        ? _keepCharge
-        : _parse(_charge.text, 2, 0, 10000);
+    // Older firmware treats a blank field as keep only for the same bank.
+    final legacy = saved.version < 6;
+    final knownCharge = _parse(_charge.text, 2, 0, 10000);
+    final charge = legacy
+        ? (_sameBattery && _charge.text.trim().isEmpty
+              ? _keepCharge
+              : knownCharge)
+        : switch (_start) {
+            _Start.keep => _sameBattery ? _keepCharge : null,
+            _Start.known => knownCharge,
+            _Start.wait => _waitForFull,
+            _Start.voltage =>
+              _restConfirmed && profile != 2 ? _restedVoltage : null,
+          };
+    final automatic = _automatic || _waiting;
     // Minimum voltage in mV, zero when disabled and null for invalid input.
-    final voltage = _automatic ? _parse(_voltage.text, 3, 1, 18000) : 0;
+    final voltage = automatic ? _parse(_voltage.text, 3, 1, 18000) : 0;
     // Exclusive current limit in mA, zero when disabled and null if invalid.
-    final tail = _automatic ? _parse(_tail.text, 3, 1, 100000) : 0;
-    // Required whole seconds, zero when disabled and null if invalid.
+    final tail = automatic ? _parse(_tail.text, 3, 1, 100000) : 0;
+    // Poll interval and display timeout in whole seconds.
     final timing = saved.timing == null
         ? null
         : (
@@ -594,7 +653,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
             seconds: _parse(_persistence.text, 0, 1, 65535) ?? 0,
           );
     final invalidAlerts = alerts != null && !_validAlerts(alerts);
-    final seconds = _automatic ? _parse(_duration.text, 0, 1, 65535) : 0;
+    final seconds = automatic ? _parse(_duration.text, 0, 1, 65535) : 0;
 
     Future<void> submit({required bool preset}) async {
       FocusScope.of(context).unfocus();
@@ -609,9 +668,17 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           tail == null ||
           seconds == null) {
         setState(() => _showErrors = true);
+        if (!legacy &&
+            ((!preset && charge == null) ||
+                (_waiting &&
+                    (voltage == null || tail == null || seconds == null)))) {
+          _showStartSection();
+        }
         return;
       }
       final settings = _Settings(
+        // No initialization state belongs in presets. Keep them usable on v5.
+        preset && saved.version == 6 ? 5 : saved.version,
         profile,
         capacity,
         reserve,
@@ -698,17 +765,21 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                 ? 'Enter 0 to 99.99%, up to 2 decimal places.'
                 : null,
           ),
-          _field(
-            _charge,
-            'Starting charge',
-            '%',
-            helper: needsCharge
-                ? 'Enter the current charge for this battery.'
-                : 'Leave blank to keep the estimate (${_decimal(saved.charge / 100)}% when opened). Enter a value to reset it.',
-            error: charge == null
-                ? 'Enter 0 to 100%, up to 2 decimal places.'
-                : null,
-          ),
+          if (!legacy && profile != null && capacity != null)
+            _startChoices(saved, profile, theme),
+          if (legacy ||
+              (_start == _Start.known && profile != null && capacity != null))
+            _field(
+              _charge,
+              legacy ? 'Starting charge' : 'Known charge',
+              '%',
+              helper: legacy && _sameBattery
+                  ? 'Leave blank to keep the estimate (${_decimal(saved.charge / 100)}% when opened). Enter a value to reset it.'
+                  : 'Enter the current charge for this battery.',
+              error: charge == null
+                  ? 'Enter 0 to 100%, up to 2 decimal places.'
+                  : null,
+            ),
           if (saved.criteria != null) ...[
             const SizedBox(height: 16),
             const Divider(),
@@ -718,15 +789,19 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                 'Automatic full charge',
                 style: theme.textTheme.titleLarge,
               ),
-              subtitle: const Text(
-                'Set the estimate to 100% when BattMon detects a full battery.',
+              subtitle: Text(
+                _waiting ? 'Required while waiting for full charge.' : 'Set the estimate to 100% when BattMon detects a full battery.',
               ),
-              value: _automatic,
-              onChanged: _saving || profile == null || capacity == null
+              value: automatic,
+              onChanged:
+                  _saving || _waiting || profile == null || capacity == null
                   ? null
-                  : _toggleAutomatic,
+                  : (enabled) => setState(() {
+                      _automatic = enabled;
+                      if (enabled) _seedCriteria();
+                    }),
             ),
-            if (_automatic) ...[
+            if (automatic) ...[
               Text(
                 'Voltage must stay at or above the threshold and current must stay positive but below the tail current for the full duration. This clears any gap in the estimate.',
                 style: theme.textTheme.bodyLarge,
@@ -762,7 +837,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                 'Choose a profile and enter the rated capacity first.',
                 style: theme.textTheme.bodyLarge,
               )
-            else if (needsCharge)
+            else if (!_sameBattery)
               Text(
                 'Set new thresholds to enable this for the new battery.',
                 style: theme.textTheme.bodyLarge,
@@ -849,7 +924,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
               _displayTimeout,
               'Feather display timeout',
               'seconds',
-              helper: 'The screen sleeps after this much inactivity. Bluetooth activity does not wake it.',
+              helper: 'The screen sleeps after this much inactivity. If disconnected, press any Feather button to wake it before reconnecting.',
               error: timing.displaySeconds == 0
                   ? 'Enter 5 to 3600 whole seconds.'
                   : null,
@@ -874,6 +949,91 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _startChoices(_Settings saved, int profile, ThemeData theme) {
+    Widget choice(_Start mode, String label) => ChoiceChip(
+      label: Text(label),
+      selected: _start == mode,
+      onSelected: _saving
+          ? null
+          : (selected) {
+              if (!selected) return;
+              setState(() {
+                _start = mode;
+                _restConfirmed = false;
+                _startError = null;
+                if (_waiting) _seedCriteria();
+              });
+            },
+    );
+
+    final voltageRange = profile == 0 ? '11.51–12.73 V' : '11.64–12.84 V';
+    return Column(
+      key: _startSection,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 16),
+        Text('Starting charge', style: theme.textTheme.titleLarge),
+        if (_startError != null)
+          Text(_startError!, style: TextStyle(color: theme.colorScheme.error)),
+        if (_sameBattery) ...[
+          const SizedBox(height: 4),
+          Text(
+            saved.charge == _waitForFull
+                ? 'Estimate pending'
+                : saved.voltageEstimate
+                ? 'Voltage estimate · ${_decimal((saved.charge - _voltageFlag) / 100)}% when opened'
+                : 'Estimate · ${_decimal(saved.charge / 100)}% when opened',
+          ),
+        ],
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            if (_sameBattery) choice(_Start.keep, 'Keep current'),
+            choice(_Start.known, 'Enter percentage'),
+            choice(_Start.wait, 'Wait for full charge'),
+            if (profile != 2) choice(_Start.voltage, 'Use rested voltage'),
+          ],
+        ),
+        if (_start == _Start.keep)
+          const Text(
+            'Replacing the battery? Choose a new starting charge even if the profile and capacity match.',
+          ),
+        if (_start == _Start.wait)
+          const Text(
+            'Saving clears the previous estimate. Voltage and current remain available until full charge sets the estimate to 100%.',
+          ),
+        if (_start == _Start.voltage) ...[
+          Text(
+            'BattMon will measure voltage when you save. A rough estimate requires idle current and a reading within $voltageRange.',
+          ),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _restConfirmed,
+            onChanged: _saving
+                ? null
+                : (checked) => setState(() {
+                    _restConfirmed = checked == true;
+                    _startError = null;
+                  }),
+            title: Text(
+              'The Trojan 12 V ${_profiles[profile]} table applies to my battery. It has rested without charging or discharging for at least 6 hours.',
+            ),
+            subtitle: const Text(
+              'Trojan recommends 24 hours of rest for best results (User’s Guide, Table 7).',
+            ),
+          ),
+          if (_showErrors && !_restConfirmed)
+            Text(
+              'Confirm the table and rest period or choose another method.',
+              style: TextStyle(color: theme.colorScheme.error),
+            ),
+        ],
+      ],
     );
   }
 

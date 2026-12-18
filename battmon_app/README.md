@@ -19,6 +19,11 @@ disconnect lasts until you tap **Connect** or relaunch the app. To switch to
 another monitor, disconnect first and select a paired monitor or use **Find
 BattMon** in Settings. When no pairing exists, setup stays on the main screen.
 
+**If a paired phone cannot reconnect**, press and release any Feather
+button, then tap **Connect**. A sleeping Feather advertises briefly at
+each scheduled poll. At long poll intervals a phone can time out before
+that window opens. A paired phone can reconnect without opening pairing mode.
+
 The monitor displays battery voltage, signed current and power, charge
 direction, estimated charge, and time to full or to reserve. Readings are
 marked stale on disconnect or 45 seconds after the next expected update
@@ -102,8 +107,8 @@ does not change the Bluetooth address or require pairing again.
    **Load preset**. Select the preset and review the form. The trash button
    deletes the local copy after confirmation.
 4. Tap **Save to BattMon** to apply the settings. A preset never includes
-   the module name or starting charge. Enter a fresh starting charge when
-   changing battery profile or capacity.
+   the module name, starting charge or rest confirmation. Choose a fresh
+   starting method when changing battery profile or capacity.
 
 Presets belong to this app installation. Other phones see applied settings
 but do not receive your preset library.
@@ -121,19 +126,52 @@ Bluetooth settings and follow the pairing steps above.
 
 - Choose Flooded, AGM or LiFePO4. Changing profiles suggests a reserve of
   50% for Flooded and AGM or 20% for LiFePO4. You can edit it before saving.
-- Enter the battery bank's rated capacity. For a new profile or capacity,
-  enter a known starting charge from 0 to 100%.
-- Leave **Starting charge** blank when editing the reserve or full-charge
-  settings to keep the running estimate. Entering a percentage resets it.
+- Enter the bank's capacity in Ah. Use the 20-hour rating for lead-acid
+  or rated capacity for LiFePO4.
+- Choose a **Starting charge** method below. When replacing a battery,
+  choose a fresh starting point even if the profile and capacity match.
 - Tap **Save to BattMon**. The app reads the settings back from the Feather
   before confirming the save. If confirmation fails, reload the settings
   before trying again.
 
+### Starting charge
+
+Update the app on each phone before installing the new firmware. Older
+firmware still uses a numeric field. On those monitors, leave the field
+blank to preserve a matching battery's charge.
+
+| Method | When to use it |
+| --- | --- |
+| **Keep current** | Keep tracking the same battery while changing other settings. This also preserves a pending estimate or a voltage estimate. |
+| **Enter percentage** | Start tracking from a known charge between 0 and 100%. |
+| **Wait for full charge** | Start without a known percentage. Review the required automatic full-charge settings below and supply the charged voltage for your battery and charger. |
+| **Use rested voltage** | Start from a rough voltage estimate for a compatible 12 V flooded or AGM bank. This option is unavailable for LiFePO4. |
+
+**Wait for full charge** clears the previous estimate when saved. While
+**Estimate pending** is displayed, BattMon still measures voltage and
+current and checks voltage warnings. Charge, runtime, time to full and
+low-charge warnings require a starting point. After a restart the battery
+stays configured and the full-charge detection period starts again. A
+successful full-charge checkpoint starts tracking at 100%.
+
+For **Use rested voltage**, confirm the selected 12 V table applies to
+your bank and the battery has rested without charging or discharging for
+at least 6 hours, preferably 24. See the [Trojan Battery User’s Guide,
+Table 7 and section 9.4](https://assets.ctfassets.net/nh2mdhlonj7m/6lQJqxzrc3Yh5dg8HNHknR/85b0d103cb3f5f85f8ba2b7c3c3ab27b/2023005-Users-Guide-FLOODED-AES-AGM-GEL-WEB.pdf#page=22).
+The Feather takes a fresh sample when you save. It requires a valid idle
+current and interpolates between table entries for flooded (11.51–12.73 V)
+or AGM (11.64–12.84 V). A failed check leaves the previous settings intact.
+An idle sample alone cannot verify the rest period.
+
+After this one-time reading, BattMon tracks current normally. The
+**Voltage estimate** label survives restarts and settings edits until
+full-charge synchronization or an explicit change of starting point.
+
 ### Polling and display
 
 Open **Settings → Battery settings → Polling and display** and save both
-values in whole seconds. The Feather stores them across restarts. Leave
-**Starting charge** blank to keep the running estimate.
+values in whole seconds. The Feather stores them across restarts. Select
+**Keep current** to preserve the running estimate.
 
 - **Maximum poll interval** defaults to 30 seconds. Choose 30–300 seconds.
   At 30 the cadence stays fixed. With a higher limit, three consecutive
@@ -149,14 +187,34 @@ values in whole seconds. The Feather stores them across restarts. Leave
 Charging, discharging, invalid readings, active or pending warnings and
 full-charge detection use the 30-second interval. A change between polls
 can go undetected until the next sample. For the quickest response, keep
-the maximum at 30 seconds. This setting controls sampling only. It does
-not put the processor into deep sleep.
+the maximum at 30 seconds.
+
+### Deep sleep and reconnecting
+
+With the display asleep, no phone connected and pairing closed, the
+Feather can pause Bluetooth and sleep until the next scheduled poll.
+It allows at least five seconds of advertising after startup and keeps
+the radio available for at least five seconds after the last disconnect.
+It stays awake if it cannot save a checkpoint or confirm the radio is idle.
+USB serial disconnects during deep sleep.
+
+A timer wake takes a reading with the display dark, checks warnings,
+resumes advertising and schedules the next poll. A button wake also takes
+a fresh reading and restores the last page. Release the button before
+pressing it again. A wake press cannot advance the page or open pairing.
+An early refresh can shorten the next interval if conditions change.
+
+Scheduled sleep preserves charge tracking and detection windows. After
+a power loss, BattMon restores the last saved charge and flags the gap.
+See the [bench checks](../REQUIREMENTS_REVIEW.md#deep-sleep-bench-checks)
+for wake timing, current draw and two-phone behavior.
 
 ### Automatic full charge
 
 This option sets the charge estimate to 100% when BattMon detects a full
-battery. It does not control the charger. It starts off after a firmware
-upgrade and resets when you change the battery profile or capacity.
+battery. It does not control the charger. Review the limits whenever
+you change the battery profile or capacity. Detection is required while
+waiting for a full charge.
 
 Turn on **Automatic full charge**, enter the **Charged voltage** for your
 battery and charger, review **Tail current** and **Duration**, and save.
@@ -236,6 +294,19 @@ write needs an ATT MTU of at least 37. The app hides timing controls on older
 firmware. In an idle version 1 report with flag 4 clear, the time field can
 contain 0x40000000 plus the extended interval in seconds. A zero field still
 means the default 30-second cadence.
+
+Version 6 keeps the 34-byte layout. At offset 8, 0–10000 is a known
+percentage in hundredths, 0xffff on write keeps the existing state and
+0xfffe means waiting for full charge. Write 0xfffd only after rest
+confirmation. A voltage estimate reads back as 0x4000 plus the current
+percentage in hundredths. Presets remain compatible with version 5 and
+store 0xffff. A rejected rested reading returns ATT error 0x9d. Waiting
+without detection returns 0x9e.
+
+In the 18-byte report, bit 7 of byte 2 marks a voltage estimate. Mask
+it off before decoding direction. The charge-valid flag stays clear while
+pending. An older app cannot edit version 6 settings and may show direction
+as unavailable for voltage estimates.
 
 ### Bluetooth alert delivery
 

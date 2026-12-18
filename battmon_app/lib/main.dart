@@ -521,7 +521,8 @@ class _MonitorScreenState extends State<MonitorScreen>
           const SizedBox(height: 8),
         ],
         Text(
-          'For first-time pairing, hold D2 on the Feather for 3 seconds.',
+          'If the screen is dark, press and release any Feather button. '
+          'For first-time pairing, then hold D2 for 3 seconds.',
           style: messageStyle,
         ),
         const SizedBox(height: 8),
@@ -760,7 +761,7 @@ class _MonitorScreenState extends State<MonitorScreen>
                   icon: const Icon(Icons.notifications_off_outlined),
                   label: const Text('Notifications off · Open settings'),
                 ),
-              if (reading?.unmeasuredGap == true)
+              if (reading?.charge != null && reading?.unmeasuredGap == true)
                 Text(
                   'Charge estimate has an unmeasured gap.',
                   style: messageStyle,
@@ -782,14 +783,17 @@ class _MonitorScreenState extends State<MonitorScreen>
                       _value(reading?.power, 'W', signed: true),
                     ),
                     _ReadingRow('Charge direction', direction),
-                    _ReadingRow(
-                      'Estimated charge',
-                      reading?.charge == null
-                          ? 'Pending'
-                          : _value(reading?.charge, '%', places: 1),
-                      chargePercent: reading?.charge,
-                      lowCharge: reading?.lowChargeWarning ?? false,
-                    ),
+                    if (reading?.charge == null)
+                      const _ReadingRow('Charge', 'Estimate pending')
+                    else
+                      _ReadingRow(
+                        reading!.voltageEstimate
+                            ? 'Voltage estimate'
+                            : 'Estimated charge',
+                        _value(reading.charge, '%', places: 1),
+                        chargePercent: reading.charge,
+                        lowCharge: reading.lowChargeWarning,
+                      ),
                     if (reading?.direction == ChargeDirection.charging)
                       _ReadingRow(
                         'Estimated time to full',

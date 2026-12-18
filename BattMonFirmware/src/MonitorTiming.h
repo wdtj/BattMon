@@ -29,6 +29,10 @@ class PollSchedule {
 public:
     bool due(int64_t nowUs) const { return nowUs >= deadlineUs; }
 
+    int64_t remainingUs(int64_t nowUs) const {
+        return due(nowUs) ? 0 : deadlineUs - nowUs;
+    }
+
     // Compare with the deadline set by the *previous* sample. Even a long
     // planned interval is valid, but a late wake gets only 15 seconds of grace.
     bool missed(int64_t nowUs) const {
@@ -46,13 +50,17 @@ public:
             // Bound the spread across a run, not just the last two readings.
             if (!stableSamples || current < highest - 0.05f || current > lowest + 0.05f) {
                 lowest = highest = current;
-                stableSamples = 1;
+                stableSamples = regular ? 1 : 0;
                 interval = minimum;
             } else {
                 lowest = fminf(lowest, current);
                 highest = fmaxf(highest, current);
-                if (stableSamples < 3) ++stableSamples;
-                if (stableSamples == 3) interval = interval * 2 < maximum ? interval * 2 : maximum;
+                // An early button wake refreshes the reading. Only scheduled
+                // polls count toward lengthening the next interval.
+                if (regular) {
+                    if (stableSamples < 3) ++stableSamples;
+                    if (stableSamples == 3) interval = interval * 2 < maximum ? interval * 2 : maximum;
+                }
             }
         }
         const int64_t next = nowUs + interval * 1000000LL;

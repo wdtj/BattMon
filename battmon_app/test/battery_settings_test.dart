@@ -53,6 +53,31 @@ Uint8List _timingPacket(int poll, int timeout, {int charge = 8250}) {
   return data.buffer.asUint8List();
 }
 
+/// V6 keeps the V5 layout and uses reserved charge codes for initialization.
+Uint8List _startPacket({
+  int profile = 2,
+  int charge = 8250,
+  int reserve = 2000,
+  bool automatic = false,
+}) {
+  final bytes = _timingPacket(30, 60);
+  bytes.setAll(
+    0,
+    _packet(
+      version: 2,
+      profile: profile,
+      capacity: profile == 255 ? 0 : 100250,
+      reserve: profile == 255 ? 0 : reserve,
+      charge: charge,
+      voltageMv: automatic ? 14200 : 0,
+      tailMa: automatic ? 4010 : 0,
+      seconds: automatic ? 180 : 0,
+    ),
+  );
+  bytes[0] = 6;
+  return bytes;
+}
+
 /// Use [tester] to open the form with [handler] answering native method calls.
 Future<List<bool?>> _open(
   WidgetTester tester,
@@ -95,6 +120,191 @@ Future<void> _tap(WidgetTester tester, String text) async {
 /// In each widget test, `tester` drives the form and `call` represents a method
 /// request to the mock Bluetooth bridge. Each `result` records route completion.
 void main() {
+  testWidgets('New LiFePO4 bank can wait with valid detection limits', (
+    tester,
+  ) async {
+    final writes = <Uint8List>[];
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') {
+        return _startPacket(profile: 255, charge: 0xffff);
+      }
+      writes.add(call.arguments as Uint8List);
+      return writes.last;
+    });
+    await _tap(tester, 'LiFePO4');
+    await tester.enterText(_field(0), '100.25');
+    await _tap(tester, 'Wait for full charge');
+    expect(find.text('Use rested voltage'), findsNothing);
+    expect(find.text('Keep current'), findsNothing);
+    expect(find.text('Known charge'), findsNothing);
+    final detection = tester.widget<SwitchListTile>(
+      find.byType(SwitchListTile),
+    );
+    expect(detection.value, isTrue);
+    expect(detection.onChanged, isNull);
+    await _tap(tester, 'Save to BattMon');
+    expect(writes, isEmpty);
+    expect(find.textContaining('0.001 to 18 V'), findsOneWidget);
+    await tester.enterText(_field(2), '14.2');
+    await _tap(tester, 'Save to BattMon');
+    expect(writes.single, _startPacket(charge: 0xfffe, automatic: true));
+    expect(result, [true]);
+  });
+
+  testWidgets(
+    'Pending charge survives unrelated edits without restarting detection',
+    (tester) async {
+      final result = await _open(tester, (call) async {
+        if (call.method == 'readSettings') {
+          return _startPacket(charge: 0xfffe, automatic: true);
+        }
+        expect(
+          call.arguments,
+          _startPacket(charge: 0xffff, reserve: 2500, automatic: true),
+        );
+        return _startPacket(charge: 0xfffe, reserve: 2500, automatic: true);
+      });
+      expect(find.text('Estimate pending'), findsOneWidget);
+      await tester.enterText(_field(1), '25');
+      await _tap(tester, 'Save to BattMon');
+      expect(result, [true]);
+    },
+  );
+
+  testWidgets(
+    'Same-profile replacement can replace a voltage estimate with known zero',
+    (tester) async {
+      final result = await _open(tester, (call) async {
+        if (call.method == 'readSettings') {
+          return _startPacket(profile: 1, charge: 0x4000 | 6250);
+        }
+        expect(call.arguments, _startPacket(profile: 1, charge: 0));
+        return call.arguments;
+      });
+      expect(find.textContaining('Voltage estimate · 62.5%'), findsOneWidget);
+      await _tap(tester, 'Enter percentage');
+      await tester.enterText(_field(2), '0');
+      await _tap(tester, 'Save to BattMon');
+      expect(result, [true]);
+    },
+  );
+
+  testWidgets(
+    'Rest confirmation applies to one profile and a single successful write',
+    (tester) async {
+      var writes = 0;
+      final result = await _open(tester, (call) async {
+        if (call.method == 'readSettings') return _startPacket(profile: 0);
+        expect(
+          call.arguments,
+          _startPacket(profile: 1, reserve: 5000, charge: 0xfffd),
+        );
+        if (++writes == 1) {
+          throw PlatformException(
+            code: 'initialization_rejected',
+            message: 'Invalid sample',
+          );
+        }
+        return _startPacket(profile: 1, reserve: 5000, charge: 0x4000 | 6500);
+      });
+      Future<void> confirmRest() async {
+        final check = find.byType(CheckboxListTile);
+        await tester.ensureVisible(check);
+        await tester.pumpAndSettle();
+        await tester.tap(check);
+        await tester.pumpAndSettle();
+      }
+
+      await _tap(tester, 'Use rested voltage');
+      expect(find.textContaining('11.51–12.73 V'), findsOneWidget);
+      await confirmRest();
+      await _tap(tester, 'AGM');
+      await _tap(tester, 'Use rested voltage');
+      expect(find.textContaining('11.64–12.84 V'), findsOneWidget);
+      await _tap(tester, 'Save to BattMon');
+      expect(find.textContaining('Confirm the table'), findsOneWidget);
+      expect(writes, 0);
+      await confirmRest();
+      await _tap(tester, 'Save to BattMon');
+      expect(find.text('Invalid sample'), findsOneWidget);
+      expect(result, isEmpty);
+      expect(
+        tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value,
+        isFalse,
+      );
+      await confirmRest();
+      await _tap(tester, 'Save to BattMon');
+      expect(writes, 2);
+      expect(result, [true]);
+    },
+  );
+
+  testWidgets(
+    'Wait request requires pending readback even on identical hardware',
+    (tester) async {
+      final result = await _open(tester, (call) async {
+        if (call.method == 'writeSettings') {
+          expect(call.arguments, _startPacket(charge: 0xfffe, automatic: true));
+        }
+        return _startPacket(automatic: true);
+      });
+      await _tap(tester, 'Wait for full charge');
+      await _tap(tester, 'Save to BattMon');
+      expect(find.textContaining('Save unconfirmed'), findsOneWidget);
+      expect(result, isEmpty);
+    },
+  );
+
+  testWidgets('Invalid starting states are rejected on read', (tester) async {
+    for (final packet in [
+      _startPacket(charge: 0xfffe), // Detection disabled.
+      _startPacket(profile: 0, charge: 0xfffd), // Write-only command.
+      _startPacket(charge: 0x4000 | 5000), // LiFePO4.
+      _startPacket(profile: 1, charge: 0x4000 | 10001),
+      _timingPacket(30, 60, charge: 0xfffe), // Legacy protocol.
+    ]) {
+      await _open(tester, (call) async => packet);
+      expect(find.textContaining('invalid battery settings'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('Presets omit waiting state and remain usable on V5', (
+    tester,
+  ) async {
+    final entries = <String, Uint8List>{};
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('battmon/presets'),
+      (call) async {
+        if (call.method == 'list') return entries;
+        final args = call.arguments as Map;
+        entries[args['name']] = args['settings'];
+        return null;
+      },
+    );
+    await _open(tester, (call) async {
+      expect(call.method, 'readSettings');
+      return _startPacket(automatic: true);
+    });
+    await _tap(tester, 'Wait for full charge');
+    await _tap(tester, 'Save as preset');
+    await tester.enterText(find.byType(TextFormField), 'House');
+    await _tap(tester, 'Save preset');
+    expect(
+      entries['House'],
+      _startPacket(automatic: true, charge: 0xffff)..[0] = 5,
+    );
+    await _tap(tester, 'Load preset');
+    await _tap(tester, 'House');
+    expect(
+      tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Keep current'))
+          .selected,
+      isTrue,
+    );
+  });
+
   testWidgets(
     'Presets stay on the phone, exclude charge and fill a different module for review',
     (tester) async {

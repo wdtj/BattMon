@@ -4,12 +4,34 @@ Reviewed the working tree on 2026-12-17, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The preceding test run passed 30 firmware tests on a host with Arduino substitutes, 35 Flutter tests and two standalone Kotlin checks. Gradle did not discover the Kotlin checks automatically. The firmware and debug APK built. These results leave physical sensors, power consumption, board wake and real phone interactions unverified.
+After the initialization and deep-sleep changes, 44 host firmware tests and 43 Flutter tests passed. Flutter analysis, the Feather firmware build and the Android debug APK build succeeded. The two standalone Kotlin checks passed in the original review. Gradle did not discover them automatically. Physical sensors, power consumption, board wake and real phone interactions remain unverified.
+
+## Battery initialization follow-up
+
+BM-014 now supports [four starting methods](battmon_app/README.md#starting-charge). The [firmware initialization tests](BattMonFirmware/test/test_battery_settings/test_initialization.h) cover persistence, interrupted full detection, failed writes, voltage warning continuity and replacement with the same profile and capacity. The [voltage tests](BattMonFirmware/test/test_battery_settings/test_rested_voltage.h) cover interpolation, range limits and invalid samples.
+
+For bench acceptance, use simulated inputs and a test configuration. Record the original settings and charge before resetting the estimate.
+
+1. Select **Wait for full charge**. Reboot during a qualifying charge. Check for **Estimate pending** on the Feather and phone, valid measurements, functioning voltage warnings and no low-charge warning. Verify that the complete detection period must elapse again before both displays show 100%.
+2. At idle current and a simulated 12.24 V, check for approximately 60% flooded and 50% AGM. Confirm **Voltage estimate** survives reboot and clears after full synchronization. Verify that invalid current, active current and out-of-table voltage leave settings unchanged.
+3. Replace the starting point with a known percentage on the same profile and capacity. Verify that the old source label disappears and that a later reserve edit preserves the new estimate. Check that LiFePO4 offers no voltage option.
+
+## Deep-sleep bench checks
+
+The target is the [Adafruit ESP32-S3 Reverse TFT Feather](https://learn.adafruit.com/esp32-s3-reverse-tft-feather/pinouts). The [ESP-IDF sleep configuration](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/system/sleep_modes.html) uses the RTC timer, active-low EXT0 on GPIO0 and active-high EXT1 on GPIO1 and GPIO2. The internal [RTC oscillator](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/system/system_time.html) can drift. Compare actual poll spacing and elapsed charge against an independent reference.
+
+1. Use a current logger at the assembly input and an independent BLE scanner. USB serial disappears during deep sleep. Set a 5 s screen timeout and 30 s maximum poll time. Disconnect all phones and close pairing. Expect a low-current interval followed by recurring polls with the display dark and at least five seconds of advertising after each restart. Measure the controller and peripheral loads together.
+2. Set the maximum to 300 s, provide steady idle readings and check that intervals grow up to the cap across wakes. Measure the delay from one acquisition to the next, including boot time. The timer should use only the time left after advertising and shutdown. Apply a simulated sustained load and confirm 30 s polling resumes.
+3. From a detail page, let the board sleep. Wake with each button in separate cycles. Check for a fresh reading on the same page. Keep D2 held through wake and verify that only a new three-second press opens pairing. Check that an early wake never delays the original poll.
+4. Leave pairing open, then connect one and two phones. Verify continued polling with the LCD dark, including a connection begun near the end of advertising. Disconnect one phone and confirm the other keeps receiving reports. Disconnect both and confirm the reconnect window before sleep.
+5. Simulate a voltage excursion and a qualifying charge across several timer wakes. Verify warning persistence, delivery after reconnect and full-charge detection. Compare Ah under a known load across scheduled sleeps and check for no new gap. Remove power during sleep and verify that configuration and warnings return, charge shows a gap and detection starts a new window.
+
+The [clock and scheduling tests](BattMonFirmware/test/test_battery_settings/test_monitor_sleep.h) and [estimator sleep tests](BattMonFirmware/test/test_battery_settings/test_estimate_sleep.h) simulate the timing and checkpoint logic. They do not exercise the physical pins, BLE stack or RTC hardware.
 
 ## Work to prioritize
 
-1. **Separate battery configuration from charge validity.** A new battery currently needs a percentage even when the owner does not know it. Save a configured battery with a pending estimate, including replacement with the same profile and capacity. Keep voltage warnings and full detection running. Test reboot while pending, a complete qualifying charge, and confirmed rested-voltage initialization for lead-acid only. Preserve the source label until synchronization.
-2. **Implement deep sleep together with timekeeping and persistence.** The current loop uses time since boot. A normal restart restores an uncertain estimate. Simply sleeping between polls would lose the preceding sample, timing and detection windows. Preserve continuity over scheduled wakes, distinguish unexpected power loss, and verify that button wakes do not postpone the next poll. Test active pairing, connected phones and advertising resumption before measuring power savings.
+1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
+2. **Verify deep sleep on the board.** Run the timing, reconnect and power checks above. Tune the advertising window using observed connection success and current draw.
 3. **Add pairing recovery and revocation.** Let a paired phone remove a peer. Provide a deliberate local clear-all action. Verify that removed phones lose access, pending alerts are retired, and battery settings and calibration survive.
 4. **Close configuration and calibration gaps.** Test an open settings form on phone B while A saves. Prevent B from overwriting newer settings silently. Document the calibration procedure and decide which profile parameters owners may override.
 
@@ -31,9 +53,9 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-009 | Present | BatteryEstimate.h profiles and battery_settings.dart offer flooded, AGM and LiFePO₄. Confirm suitable defaults for the installed bank. |
 | BM-010 | Partial | Capacity and reserve are editable. Efficiency and Peukert exponent are fixed in BatteryEstimate.h lines 431–435. Clarify the scope of battery-specific overrides and show the relevant capacity rating basis. |
 | BM-011 | Partial | BattMonBle.cpp supports two connections and 500–750 ms advertising. main.dart marks stale reports. Confirm concurrent delivery and radio sleep between events. |
-| BM-012 | Partial | main.cpp lines 170–186 integrate elapsed time within a boot. BatteryEstimate.h flags gaps on restore. No continuous time base across deep sleep was found. |
+| BM-012 | Present | MonitorClock.h bridges monotonic timestamps across planned sleep using elapsed RTC ticks. main.cpp resumes the previous current sample only after checking retained state. Verify long-run timing and Ah. |
 | BM-013 | Present | detectFullCharge checks positive current below tail, voltage, continuity and duration. Tests cover interruptions and one-time synchronization. Pending startup depends on BM-014. |
-| BM-014 | Partial | BatteryEstimate.h lines 202, 241 and 332 couple initialization to capacity. The app requires starting charge for changed capacity/profile. No configured wait-for-full mode or confirmed rested-voltage workflow was found. |
+| BM-014 | Present | BatteryEstimate.h tracks pending, voltage-based and known starting points. RestedVoltage.h uses the Trojan 12 V tables after confirmation in battery_settings.dart. See the bench checks above. |
 | BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
 | BM-016 | Present | AlertJournal.h, BattMonBluetooth.kt and MonitoringService.kt handle per-phone pending events, acknowledgments and background delivery. Run the [two-phone bench check](battmon_app/README.md#two-phone-bench-check), including a power cycle. |
 | BM-017 | Partial | Timed pairing and bond checks exist. BattMonBle.cpp rejects out-of-window enrollment. No user-directed removal or local clear-all control was found. |
@@ -41,8 +63,8 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-019 | Present | main.cpp updateDisplay sleeps the panel, disables the backlight and consumes the wake press. Check all buttons, pairing countdown and monitoring with the display off. |
 | BM-020 | Present | sampleMeasurements multiplies same-poll voltage and signed current. Invalid inputs leave power unavailable. Verify both signs and each failed channel. |
 | BM-021 | Present | sampleVoltage runs independently of current integration. It tracks persistence, resets interrupted windows and retains active warnings through invalid readings. Test both recovery boundaries. |
-| BM-022 | Partial | NVS stores calibration, settings, warnings and charge checkpoints. Pre-sleep commit and scheduled wake restoration are missing. Exercise power loss during updates and verify restored state. |
-| BM-023 | Missing | main.cpp lines 672 onward repeatedly poll and delay 2 ms. No deep-sleep entry, RTC deadline wake or button wake configuration was found. LCD sleep alone leaves the processor running. |
+| BM-022 | Present | NVS holds calibration, settings, warnings and charge checkpoints. Changed totals are saved before sleep. A checksummed RTC snapshot restores sample history and timers only when flash agrees. Exercise power loss during updates. |
+| BM-023 | Present | main.cpp sleepBetweenPolls and BattMonBle.cpp coordinate radio shutdown, timer and button wakes. Confirm current draw and wake behavior on the target board. |
 | BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. ChargeTime.h formats the result. Tests cover invalid inputs and rate changes. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. MonitorNamePacket.kt handles encoding. Verify rename and reset on two phones, including lists and notifications after restart. |

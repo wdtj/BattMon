@@ -29,6 +29,7 @@ struct Report {
     bool lowChargeWarning;  ///< Charge warning remains active until recovery.
     uint8_t voltageWarning;  ///< Clear, low or high.
     uint16_t pollSeconds;     ///< Regular polling interval following this report.
+    bool voltageEstimate;     ///< Charge was initialized from rested terminal voltage.
 };
 
 /**
@@ -47,10 +48,25 @@ void begin(const BatteryEstimate& estimate);
  */
 void update();
 
+/// Loop-only. Require a reconnect window after starting advertising or losing
+/// the last link, no pairing or links, and no outstanding reports or alert saves.
+bool canSleep();
+
+/// Stop advertising and confirm there was no connection racing the stop.
+/// A false result leaves monitoring enabled. On true, call cancelSleep() if
+/// local input, a pending poll or a failed checkpoint prevents sleeping.
+bool pauseForSleep();
+void cancelSleep();
+
+/// Last check before deep sleep. A false result cancels the pause. After true
+/// the controller is off and the caller must enter deep sleep immediately.
+bool shutdownForSleep();
+
 /// Respond to protected settings, name and alert requests on the measurement loop.
 /// @param[in,out] estimate Battery estimator that supplies reads and validates and saves writes.
+/// @param measureRestedPercent Take a fresh sample only for a confirmed voltage initialization.
 /// @return True when an accepted settings write needs a fresh report.
-bool processRequests(BatteryEstimate& estimate);
+bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(uint8_t profile));
 
 /**
  * @brief Queue the latest report for the read characteristic and notifications.

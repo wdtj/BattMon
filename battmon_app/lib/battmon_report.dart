@@ -35,6 +35,7 @@ class BattMonReport {
     required this.reserveReached,
     this.voltageAlert,
     this.lowChargeWarning = false,
+    this.voltageEstimate = false,
   });
 
   /// Battery terminal voltage in volts.
@@ -48,6 +49,9 @@ class BattMonReport {
 
   /// Estimated charge remaining as a percentage from 0 to 100.
   final double? charge;
+
+  /// True until the rested-voltage starting point is replaced or synchronized.
+  final bool voltageEstimate;
 
   /// Estimated hours to the configured reserve during sustained discharge.
   final double? runtime;
@@ -83,8 +87,8 @@ class BattMonReport {
     final data = ByteData.sublistView(bytes);
     // Bit mask for valid measurements, unmeasured gaps, and reserve status.
     final flags = bytes[1];
-    // Wire index into ChargeDirection, checked before looking up the label.
-    final direction = bytes[2];
+    // Version 6 settings add a source flag without changing the report length.
+    final direction = bytes[2] & 0x7f;
     // Test the zero-based bit position in the report flags.
     bool has(int bit) => (flags & (1 << bit)) != 0;
 
@@ -109,6 +113,7 @@ class BattMonReport {
         (time & 0x80000000) != 0;
 
     return BattMonReport(
+      voltageEstimate: has(3) && (bytes[2] & 0x80) != 0,
       pollSeconds: extendedIdle ? idleSeconds : 30,
       voltage: has(0) ? data.getUint16(4, Endian.little) / 1000 : null,
       current: has(1) ? data.getInt16(6, Endian.little) / 100 : null,

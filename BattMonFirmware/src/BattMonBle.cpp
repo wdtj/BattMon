@@ -8,6 +8,7 @@
 #include "AlertProtocol.h"
 #include "ModuleName.h"
 #include "ChargeTime.h"
+#include "MonitorClock.h"
 
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -24,6 +25,8 @@ constexpr char alertsId[] = "6fc1c0a3-38de-4be4-bc17-c459c77d9960";
 constexpr char nameId[] = "6fc1c0a4-38de-4be4-bc17-c459c77d9960";
 constexpr size_t maxConnections = 2;
 constexpr int64_t secondUs = 1000000;  ///< Microseconds per second.
+constexpr int64_t reconnectWindowUs = 5 * secondUs;
+constexpr int64_t pauseTimeoutUs = 250000;
 constexpr int64_t pairingDurationUs = 120 * secondUs;  ///< Lifetime of one locally opened window.
 /// Time allowed to verify a connection by writing the protected subscription descriptor.
 constexpr int64_t subscribeTimeoutUs = 15 * secondUs;
@@ -41,7 +44,7 @@ constexpr uint16_t noConnection = UINT16_MAX;  ///< Peer ID before connect and a
  * | ------ | ----- |
  * | 0 | Protocol version |
  * | 1 | Bits 0 through 4 mark voltage, current, power, charge and runtime as present. Bit 5 marks an unmeasured gap and bit 6 marks reserve reached. Bit 7 marks low charge. |
- * | 2 | Charge direction |
+ * | 2 | Charge direction in bits 0–6. Bit 7 marks a voltage estimate. |
  * | 3 | Voltage warning (0 clear, 1 low, 2 high) |
  * | 4 | Voltage in millivolts, unsigned 16-bit |
  * | 6 | Current in hundredths of an ampere, signed 16-bit |
@@ -76,10 +79,18 @@ enum class AttributeUpdate {
 ModuleName moduleName;   ///< Owned by the measurement loop.
 char deviceName[16] = "BattMon";  ///< Boot-lifetime name initialized from the Bluetooth MAC.
 
-/// Protects enrollment state and queued settings shared by the loop and Bluetooth tasks.
+/// Protects enrollment, advertising, link count and requests shared between tasks.
 portMUX_TYPE stateLock = portMUX_INITIALIZER_UNLOCKED;
 int64_t pairingDeadlineUs = 0;        ///< Monotonic time when enrollment closes, or zero when canceled.
 uint32_t pairingPasskey = noPasskey;  ///< Display code for the current enrollment attempt.
+// Only the loop starts/stops advertising. Callbacks report completion and
+// link changes. Count links from CONNECT, including pre-authentication links.
+enum class Advertising { WaitingForReport, Ready, Starting, Running, Stopping, Paused };
+Advertising advertisingState = Advertising::WaitingForReport;
+unsigned connected = 0;
+int64_t startRetryUs = 0;
+int64_t stayAwakeUntilUs = 0;
+bool stopOutstanding = false;  // A late stop event must never confirm a later pause.
 uint8_t latestFrame[frameSize]{1};    ///< Latest loop-owned frame. Bluedroid copies it on submission.
 bool reportDirty = false;              ///< Loop-owned flag for a report awaiting submission.
 std::atomic<uint16_t> reportHandle{0};  ///< Callback publishes the handle to the loop once allocated.
@@ -154,6 +165,27 @@ struct Peer {
 };
 Peer peers[maxConnections];
 std::atomic<bool> bondsChanged{true};
+int64_t retryBondsAt = 0;  ///< Loop-owned deadline for retrying the bond directory.
+bool alertsSaved = false;  ///< Avoid sleeping with a failed alert journal write.
+
+void enableAdvertising() {
+    portENTER_CRITICAL(&stateLock);
+    if (advertisingState == Advertising::WaitingForReport) advertisingState = Advertising::Ready;
+    portEXIT_CRITICAL(&stateLock);
+}
+
+void serviceAdvertising(int64_t now) {
+    portENTER_CRITICAL(&stateLock);
+    const bool start = connected < maxConnections && now >= startRetryUs &&
+                       (advertisingState == Advertising::Ready || advertisingState == Advertising::Starting);
+    if (start) {
+        advertisingState = Advertising::Starting;
+        // The Arduino wrapper does not return a status for an enqueue failure.
+        startRetryUs = now + secondUs;
+    }
+    portEXIT_CRITICAL(&stateLock);
+    if (start) BLEDevice::startAdvertising();
+}
 
 Peer* findPeer(uint16_t connection) {
     for (Peer& peer : peers) {
@@ -260,6 +292,25 @@ void disconnectPeer(Peer& peer) {
  * @param data Event-specific passkey or authentication information.
  */
 void handleGap(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* data) {
+    if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT) {
+        portENTER_CRITICAL(&stateLock);
+        if (advertisingState == Advertising::Starting && data->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+            advertisingState = Advertising::Running;
+            stayAwakeUntilUs = esp_timer_get_time() + reconnectWindowUs;
+        }
+        portEXIT_CRITICAL(&stateLock);
+        return;
+    }
+    if (event == ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT) {
+        portENTER_CRITICAL(&stateLock);
+        stopOutstanding = false;
+        if (advertisingState == Advertising::Stopping) {
+            advertisingState = data->adv_stop_cmpl.status == ESP_BT_STATUS_SUCCESS
+                                   ? Advertising::Paused : Advertising::Ready;
+        }
+        portEXIT_CRITICAL(&stateLock);
+        return;
+    }
     if (event == ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT || event == ESP_GAP_BLE_CLEAR_BOND_DEV_COMPLETE_EVT) {
         bondsChanged = true;
         return;
@@ -388,7 +439,7 @@ void reportUpdated(esp_gatt_if_t interface) {
     if (!hasReport) {
         hasReport = true;
         if (serviceStarted) {
-            BLEDevice::startAdvertising();
+            enableAdvertising();
         }
     }
     const int64_t now = esp_timer_get_time();
@@ -431,10 +482,17 @@ void handleGatts(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_ble_ga
         case ESP_GATTS_START_EVT:
             serviceStarted = data->start.status == ESP_GATT_OK;
             if (serviceStarted && hasReport) {
-                BLEDevice::startAdvertising();
+                enableAdvertising();
             }
             break;
         case ESP_GATTS_CONNECT_EVT: {
+            portENTER_CRITICAL(&stateLock);
+            ++connected;
+            // A new link stops connectable advertising. If a pause is in
+            // progress let its completion arrive before restarting.
+            if (advertisingState != Advertising::Stopping) advertisingState = Advertising::Ready;
+            startRetryUs = 0;
+            portEXIT_CRITICAL(&stateLock);
             Peer* peer = findPeer(noConnection);
             if (!peer) {
                 esp_ble_gap_disconnect(data->connect.remote_bda);
@@ -444,23 +502,23 @@ void handleGatts(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_ble_ga
             memcpy(peer->address, data->connect.remote_bda, sizeof(peer->address));
             peer->subscribeDeadlineUs = esp_timer_get_time() + subscribeTimeoutUs;
             awaitingSubscription = true;
-            // The controller stops connectable advertising when a central connects.
-            if (findPeer(noConnection)) BLEDevice::startAdvertising();
             break;
         }
         case ESP_GATTS_DISCONNECT_EVT: {
             Peer* peer = findPeer(data->disconnect.conn_id);
-            if (!peer) break;
-            const bool wasFull = !findPeer(noConnection);
             portENTER_CRITICAL(&stateLock);
-            requests[peer - peers].pending = false;
-            if (peer->enrollmentDeadlineUs && peer->enrollmentDeadlineUs == pairingDeadlineUs) {
-                pairingPasskey = noPasskey;
+            if (connected) --connected;
+            stayAwakeUntilUs = esp_timer_get_time() + reconnectWindowUs;
+            if (peer) {
+                requests[peer - peers].pending = false;
+                if (peer->enrollmentDeadlineUs && peer->enrollmentDeadlineUs == pairingDeadlineUs) {
+                    pairingPasskey = noPasskey;
+                }
             }
             portEXIT_CRITICAL(&stateLock);
+            if (!peer) break;
             *peer = Peer{};
             checkSubscriptionDeadlines();
-            if (wasFull) BLEDevice::startAdvertising();
             break;
         }
         case ESP_GATTS_READ_EVT:
@@ -549,7 +607,8 @@ const uint8_t* identityFor(const uint8_t* address) {
 }
 
 void recordAlerts(bool lowCharge, uint8_t voltage) {
-    if (!journal.update(alertProtocol::mask(lowCharge, voltage))) {
+    alertsSaved = journal.update(alertProtocol::mask(lowCharge, voltage));
+    if (!alertsSaved) {
         Serial.println("Could not save pending alerts. Retrying on next sample.");
     }
 }
@@ -672,6 +731,7 @@ void publish(const Report& report, ChargeDirection direction) {
     }
     if (isfinite(report.chargePercent)) {
         frame[1] |= 1 << 3;
+        if (report.voltageEstimate) frame[2] |= 0x80;
         writeLittleEndian(frame + 12, lround(report.chargePercent * 100), 2);
     }
     if (direction == ChargeDirection::Charging) {
@@ -700,6 +760,7 @@ void update() {
     static int64_t nextCheckUs = 0;
     const uint16_t handle = reportHandle.load();  ///< Report attribute handle, zero until registration.
     const int64_t now = esp_timer_get_time();  ///< Current monotonic time in microseconds.
+    serviceAdvertising(now);
     const AttributeUpdate state = attributeUpdate.load();  ///< Snapshot of the last submission's state.
     /// A timeout check or retry is due even if no new report has been queued.
     const bool checkDue = now >= nextCheckUs &&
@@ -719,8 +780,86 @@ void update() {
     }
 }
 
-bool processRequests(BatteryEstimate& estimate) {
-    static int64_t retryBondsAt = 0;
+// The measurement loop owns pending reports and flash work. Only the
+// Bluedroid callbacks change link count or confirm advertising transitions.
+static bool readyForSleep(Advertising required) {
+    if (reportDirty || attributeUpdate != AttributeUpdate::Idle || !alertsSaved ||
+        bondsChanged || retryBondsAt) return false;
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&stateLock);
+    const bool ready = advertisingState == required && !stopOutstanding && !connected &&
+                       now >= pairingDeadlineUs && now >= stayAwakeUntilUs;
+    portEXIT_CRITICAL(&stateLock);
+    return ready;
+}
+
+bool canSleep() { return readyForSleep(Advertising::Running); }
+
+void cancelSleep() {
+    portENTER_CRITICAL(&stateLock);
+    if (advertisingState == Advertising::Paused || advertisingState == Advertising::Stopping) {
+        advertisingState = Advertising::Ready;
+        startRetryUs = 0;
+    }
+    portEXIT_CRITICAL(&stateLock);
+    // update() restarts advertising when a link slot is free. A timed-out
+    // stop remains outstanding until its callback, blocking further pauses.
+}
+
+bool pauseForSleep() {
+    if (!canSleep()) return false;
+    portENTER_CRITICAL(&stateLock);
+    const bool stopping = advertisingState == Advertising::Running && !connected;
+    if (stopping) {
+        advertisingState = Advertising::Stopping;
+        stopOutstanding = true;
+    }
+    portEXIT_CRITICAL(&stateLock);
+    if (!stopping) return false;
+    const int64_t deadline = esp_timer_get_time() + pauseTimeoutUs;
+    if (esp_ble_gap_stop_advertising() != ESP_OK) {
+        portENTER_CRITICAL(&stateLock);
+        stopOutstanding = false;
+        advertisingState = connected ? Advertising::Ready : Advertising::Running;
+        stayAwakeUntilUs = esp_timer_get_time() + reconnectWindowUs;
+        portEXIT_CRITICAL(&stateLock);
+        return false;
+    }
+    while (esp_timer_get_time() < deadline) {
+        portENTER_CRITICAL(&stateLock);
+        const bool waiting = stopOutstanding;
+        portEXIT_CRITICAL(&stateLock);
+        if (!waiting) break;
+        delay(1);
+    }
+    if (readyForSleep(Advertising::Paused)) {
+        // A central can win a link just as GAP disables advertising. Send a
+        // non-notifying GATT update through the callback queue after the stop
+        // so that any earlier CONNECT event is visible before the final check.
+        attributeUpdate = AttributeUpdate::Checking;
+        if (esp_ble_gatts_set_attr_value(reportHandle.load(), sizeof(latestFrame), latestFrame) == ESP_OK) {
+            while (attributeUpdate == AttributeUpdate::Checking && esp_timer_get_time() < deadline) {
+                delay(1);
+            }
+            if (readyForSleep(Advertising::Paused)) return true;
+        } else {
+            attributeUpdate = AttributeUpdate::Idle;
+        }
+    }
+    cancelSleep();
+    return false;
+}
+
+bool shutdownForSleep() {
+    if (!readyForSleep(Advertising::Paused)) {
+        cancelSleep();
+        return false;
+    }
+    BLEDevice::deinit(false);
+    return true;
+}
+
+bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(uint8_t)) {
     if (bondsChanged.exchange(false) || (retryBondsAt && esp_timer_get_time() >= retryBondsAt)) {
         retryBondsAt = refreshBonds() ? 0 : esp_timer_get_time() + secondUs;
     }
@@ -755,7 +894,23 @@ bool processRequests(BatteryEstimate& estimate) {
         } else if (request.write) {
             BatterySettings settings;
             memcpy(&settings, request.value, sizeof(settings));
-            const bool saved = estimate.applySettings(settings, esp_timer_get_time());
+            // Application ATT errors distinguish a rejected starting point from
+            // a transport failure or a failed flash commit on the phone.
+            double restedPercent = NAN;
+            if (settings.version == 6 && settings.chargePercent100 == BatteryEstimate::restedCharge) {
+                restedPercent = measureRestedPercent(settings.profile);
+                if (!isfinite(restedPercent)) {
+                    reply(request, static_cast<esp_gatt_status_t>(0x9d));
+                    return false;
+                }
+            }
+            if (settings.version == 6 && !settings.detectionSeconds &&
+                (settings.chargePercent100 == BatteryEstimate::waitForFull ||
+                 (settings.chargePercent100 == BatteryEstimate::keepCharge && estimate.pending()))) {
+                reply(request, static_cast<esp_gatt_status_t>(0x9e));
+                return false;
+            }
+            const bool saved = estimate.applySettings(settings, monitorTimeUs(), restedPercent);
             reply(request, saved ? ESP_GATT_OK : ESP_GATT_ERR_UNLIKELY);
             return saved;
         } else {

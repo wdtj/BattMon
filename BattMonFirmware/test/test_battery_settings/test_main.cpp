@@ -80,13 +80,13 @@ void tearDown() {}
 static void test_settings_round_trip() {
     BatteryEstimate battery;  // Initially unconfigured estimator.
     // Expected packet before setup, with no profile or charge estimate.
-    const BatterySettings empty{5, UINT8_MAX, 0, 0, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings empty{6, UINT8_MAX, 0, 0, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
     const auto initial = battery.settings();  // First read before any settings write.
     TEST_ASSERT_EQUAL_MEMORY(&empty, &initial, sizeof(empty));
     TEST_ASSERT_FALSE(battery.applySettings({5, 2, 125500, 2134, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 0));
 
     // Non-default values exercise every field through storage and readback.
-    const BatterySettings request{5, 2, 125500, 2134, 7589, 14250, 5020, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings request{6, 2, 125500, 2134, 7589, 14250, 5020, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
     TEST_ASSERT_TRUE(battery.applySettings(request, 0));
     TEST_ASSERT_TRUE(fabs(battery.remainingAh() - 125.5 * 0.7589) < 1e-9);
     TEST_ASSERT_FALSE(battery.hasGap());
@@ -100,14 +100,14 @@ static void test_settings_round_trip() {
 static void test_rejected_changes_leave_live_and_saved_estimates_intact() {
     BatteryEstimate battery;  // Live instance receiving the invalid writes.
     // Baseline settings that must survive every rejected update.
-    const BatterySettings original{5, 1, 100000, 5000, 8000, 14400, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings original{6, 1, 100000, 5000, 8000, 14400, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
     TEST_ASSERT_TRUE(battery.applySettings(original, 0));
     // Packets with invalid fields or incompatible combinations.
     const BatterySettings invalid[] = {
         {9, 1, 100000, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, {5, 3, 100000, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
         {5, 1, 0, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},      {5, 1, 100000, 10000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
         {5, 1, 100000, 5000, 10001, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        // A change of profile or capacity requires a starting charge.
+        // A change of profile or capacity cannot keep the previous estimate.
         {5, 0, 100000, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
         {5, 1, 100001, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
         // The three detection fields must be valid together or all disabled.
@@ -401,7 +401,7 @@ static void test_v2_checkpoint_keeps_reserve_and_disables_detection() {
     Samples run;  // Migrated estimate exposed to qualifying samples.
     run.battery.restore();
     // Expected settings after migration with all three detection limits disabled.
-    const BatterySettings expected{5, 1, 100000, 3500, 7000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings expected{6, 1, 100000, 3500, 7000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
     const auto restored = run.battery.settings();  // First settings packet after migration.
     TEST_ASSERT_EQUAL_MEMORY(&expected, &restored, sizeof(expected));
     // Poll times in seconds extend past the suggested 180 s detection period.
@@ -639,6 +639,10 @@ static void test_fast_poll_during_pending_detections() {
 
 #include "test_alert_journal.h"
 #include "test_module_name.h"
+#include "test_initialization.h"
+#include "test_estimate_sleep.h"
+#include "test_monitor_sleep.h"
+#include "test_rested_voltage.h"
 #include "../../src/AlertProtocol.h"
 
 static void test_alert_protocol() {
@@ -663,6 +667,10 @@ void setup() {
     while (!Serial) delay(10);
     delay(250);
     UNITY_BEGIN();
+    RUN_TEST(test_rested_voltage_lookup);
+    runInitializationTests();
+    runEstimateSleepTests();
+    runMonitorSleepTests();
     RUN_TEST(test_schedule_requires_stable_idle_and_respects_maximum);
     RUN_TEST(test_schedule_recovers_fast_polling_and_handles_settings_edits);
     RUN_TEST(test_timing_migration_and_atomic_settings_save);
