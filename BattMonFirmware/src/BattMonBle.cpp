@@ -905,8 +905,7 @@ void publish(const Report& report, ChargeDirection direction) {
         writeLittleEndian(frame + 14, 0x40000000u | report.pollSeconds, 4);
     } else if (isfinite(report.runtimeHours)) {
         frame[1] |= 1 << 4;
-        writeLittleEndian(frame + 14, static_cast<uint32_t>(
-            round(fmin(report.runtimeHours * 100, UINT32_MAX))), 4);
+        writeLittleEndian(frame + 14, chargeTime::runtimeHundredths(report.runtimeHours), 4);
     }
     if (report.unmeasuredGap) {
         frame[1] |= 1 << 5;

@@ -15,6 +15,17 @@ inline uint32_t encode(double hours) {
     return toFullTag | static_cast<uint32_t>(minutes);
 }
 
+/// Use the same discharge precision on the display and in the BLE report.
+inline uint32_t runtimeHundredths(double hours) {
+    return static_cast<uint32_t>(round(fmin(hours * 100.0, UINT32_MAX)));
+}
+
+/// Durations can exceed 24 hours. Pad short hours and retain all larger digits.
+template <size_t N>
+void formatMinutes(char (&text)[N], unsigned long minutes) {
+    snprintf(text, N, "%02lu:%02lu", minutes / 60, minutes % 60);
+}
+
 /// Keep sub-minute estimates distinct from a full battery.
 template <size_t N>
 void format(char (&text)[N], double hours) {
@@ -24,10 +35,18 @@ void format(char (&text)[N], double hours) {
         snprintf(text, N, "--");
     } else if (!minutes) {
         snprintf(text, N, "Full");
-    } else if (minutes < 60) {
-        snprintf(text, N, "%lum", minutes);
     } else {
-        snprintf(text, N, "%luh %02lum", minutes / 60, minutes % 60);
+        formatMinutes(text, minutes);
     }
+}
+
+template <size_t N>
+void formatRuntime(char (&text)[N], double hours) {
+    if (!isfinite(hours) || hours < 0) {
+        snprintf(text, N, "--");
+        return;
+    }
+    const double minutes = runtimeHundredths(hours) * 60.0 / 100.0;
+    formatMinutes(text, static_cast<unsigned long>(round(minutes)));
 }
 }  // namespace chargeTime

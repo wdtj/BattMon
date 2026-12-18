@@ -4,7 +4,7 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The pairing, calibration, battery settings and shared name changes passed 59 host firmware tests, 53 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Physical sensors, power consumption and board wake remain unverified.
+The current build passed 60 host firmware tests, 54 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. Physical sensors, power consumption and board wake remain unverified.
 
 ## Calibration and battery settings follow-up
 
@@ -72,7 +72,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-021 | Present | sampleVoltage runs independently of current integration. It tracks persistence, resets interrupted windows and retains active warnings through invalid readings. Test both recovery boundaries. |
 | BM-022 | Present | NVS holds calibration, settings, warnings and charge checkpoints. Changed totals are saved before sleep. A checksummed RTC snapshot restores sample history and timers only when flash agrees. Exercise power loss during updates. |
 | BM-023 | Present | main.cpp sleepBetweenPolls and BattMonBle.cpp coordinate radio shutdown, timer and button wakes. Confirm current draw and wake behavior on the target board. |
-| BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. ChargeTime.h formats the result. Tests cover invalid inputs and rate changes. |
+| BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Tests cover invalid inputs, rate changes and HH:MM formatting. Check the LCD and phones together during charging. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. BattMonBluetooth.kt checks for outdated services on paired phones. Both phones displayed the stored name and factory ID. Flutter tests cover remote rename and reset. Verify live changes, lists and notifications after restart on hardware. |
 

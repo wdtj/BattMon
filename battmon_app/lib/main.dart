@@ -338,13 +338,12 @@ class _MonitorScreenState extends State<MonitorScreen>
     }
   }
 
-  String _timeToFull(int? minutes) {
+  /// Display elapsed hours without wrapping at midnight.
+  String _duration(int? minutes) {
     if (minutes == null) return '—';
-    if (minutes == 0) return 'Full';
-    return [
-      if (minutes >= 60) '${minutes ~/ 60} h',
-      if (minutes % 60 != 0) '${minutes % 60} min',
-    ].join(' ');
+    final hours = (minutes ~/ 60).toString().padLeft(2, '0');
+    final remainder = (minutes % 60).toString().padLeft(2, '0');
+    return '$hours:$remainder';
   }
 
   /// Formats [value] with [unit] and [places] decimal places.
@@ -820,14 +819,16 @@ class _MonitorScreenState extends State<MonitorScreen>
                     if (reading?.direction == ChargeDirection.charging)
                       _ReadingRow(
                         'Estimated time to full',
-                        _timeToFull(reading?.minutesToFull),
+                        reading?.minutesToFull == 0
+                            ? 'Full'
+                            : _duration(reading?.minutesToFull),
                       )
                     else
                       _ReadingRow(
                         'Estimated runtime',
                         reading?.reserveReached == true
                             ? 'Reserve reached'
-                            : _value(reading?.runtime, 'h'),
+                            : _duration(reading?.minutesToReserve),
                       ),
                   ],
                 ),

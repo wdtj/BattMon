@@ -280,12 +280,35 @@ static void test_charge_time_format_and_wire_value() {
     TEST_ASSERT_EQUAL_UINT32(0x80000000u, chargeTime::encode(0));
     TEST_ASSERT_EQUAL_UINT32(0x80000087u, chargeTime::encode(2.25));
     chargeTime::format(text, 2.25);
-    TEST_ASSERT_EQUAL_STRING("2h 15m", text);
+    TEST_ASSERT_EQUAL_STRING("02:15", text);
     chargeTime::format(text, 0.001);
-    TEST_ASSERT_EQUAL_STRING("1m", text);
+    TEST_ASSERT_EQUAL_STRING("00:01", text);
+    chargeTime::format(text, 0.999);
+    TEST_ASSERT_EQUAL_STRING("01:00", text);
+    chargeTime::format(text, 100.5);
+    TEST_ASSERT_EQUAL_STRING("100:30", text);
     chargeTime::format(text, 0);
     TEST_ASSERT_EQUAL_STRING("Full", text);
     chargeTime::format(text, NAN);
+    TEST_ASSERT_EQUAL_STRING("--", text);
+}
+
+static void test_runtime_format_matches_ble_precision() {
+    char text[32];
+    TEST_ASSERT_EQUAL_UINT32(489, chargeTime::runtimeHundredths(4.89));
+    chargeTime::formatRuntime(text, 4.89);
+    TEST_ASSERT_EQUAL_STRING("04:53", text);
+    chargeTime::formatRuntime(text, 0.006);  // BLE rounds to 0.01 h first.
+    TEST_ASSERT_EQUAL_STRING("00:01", text);
+    chargeTime::formatRuntime(text, 0.99);
+    TEST_ASSERT_EQUAL_STRING("00:59", text);
+    chargeTime::formatRuntime(text, 0.999);
+    TEST_ASSERT_EQUAL_STRING("01:00", text);
+    chargeTime::formatRuntime(text, 123.75);
+    TEST_ASSERT_EQUAL_STRING("123:45", text);
+    chargeTime::formatRuntime(text, 0);
+    TEST_ASSERT_EQUAL_STRING("00:00", text);
+    chargeTime::formatRuntime(text, NAN);
     TEST_ASSERT_EQUAL_STRING("--", text);
 }
 
@@ -683,6 +706,7 @@ void setup() {
     RUN_TEST(test_time_to_full_uses_profile_and_recent_charging_rate);
     RUN_TEST(test_time_to_full_resets_on_invalid_idle_and_discharge);
     RUN_TEST(test_charge_time_format_and_wire_value);
+    RUN_TEST(test_runtime_format_matches_ble_precision);
     runAlertJournalTests();
     runPairingTests();
     runModuleNameTests();

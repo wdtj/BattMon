@@ -344,14 +344,15 @@ void printEstimate(Print& output) {
 /// Show time to full while charging, including when below the reserve.
 /// @param output Text destination.
 void printRuntime(Print& output) {
+    char text[32];
     if (chargeDirection(latest.current) == ChargeDirection::Charging) {
-        char text[32];
         chargeTime::format(text, estimate.hoursToFull());
         output.printf("Est. time to full: %s\n", text);
     } else if (estimate.reserveReached()) {
         output.println("Reserve reached");
     } else {
-        printMeasurement(output, "Est. runtime", "h", estimate.hoursToReserve(), false);
+        chargeTime::formatRuntime(text, estimate.hoursToReserve());
+        output.printf("Est. runtime: %s\n", text);
     }
 }
 
@@ -659,7 +660,9 @@ void drawPage() {
                 drawCentered("Reserve", 44, 4, ST77XX_YELLOW);
                 drawCentered("reached", 90, 4, ST77XX_YELLOW);
             } else {
-                drawDetail("Est. runtime", " h", estimate.hoursToReserve(), false);
+                drawCentered("Est. runtime", 24, 3, ST77XX_CYAN);
+                chargeTime::formatRuntime(text, estimate.hoursToReserve());
+                drawCentered(text, 81, 5);
             }
             break;
     }

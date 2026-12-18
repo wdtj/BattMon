@@ -56,6 +56,12 @@ class BattMonReport {
   /// Estimated hours to the configured reserve during sustained discharge.
   final double? runtime;
 
+  /// Round the reported hundredths of an hour to the nearest whole minute.
+  int? get minutesToReserve {
+    final hours = runtime;
+    return hours == null ? null : (hours * 60).round();
+  }
+
   /// Whole minutes to full during charging, or zero for a full battery.
   final int? minutesToFull;
 

@@ -39,13 +39,18 @@ load still appears in current and power and counts toward battery use. At
 −0.20 A the display shows **Discharging**, and at +0.20 A it shows **Charging**.
 Runtime needs two consecutive discharge readings and a valid voltage.
 
-### Estimated time to full
+### Estimated runtime and time to full
+
+The Feather and Android show time estimates as **HH:MM**. For example,
+**04:53** means 4 hours and 53 minutes remaining. Hours can exceed 24.
+Runtime to reserve rounds to the nearest minute. Time to full rounds up
+so the final minute stays visible until the battery reaches **Full**.
 
 While charging, the Feather home screen shows **To full** in place of watts.
 Use **Next** to view power or the larger time estimate. Android shows
 **Estimated time to full** even if the bank is still below reserve. For
 example, a 100 Ah AGM bank at 62% taking in 10 A has 38 Ah left to add.
-At 95% efficiency, the estimate is 4 hours.
+At 95% efficiency, the estimate is **04:00**.
 
 The projection uses the first measured net input, then weights each new
 reading 25% and the previous average 75%. It resets after a gap or change

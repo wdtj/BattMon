@@ -682,6 +682,34 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Runtime rounds to HH:MM without wrapping after a day', (
+    tester,
+  ) async {
+    final events = await _connected(tester);
+    final frame = _dischargeFrame();
+    expect(find.text('07:13'), findsOneWidget);
+    for (final entry in {
+      0: '00:00',
+      1: '00:01',
+      99: '00:59',
+      100: '01:00',
+      489: '04:53',
+      2450: '24:30',
+      10005: '100:03',
+    }.entries) {
+      ByteData.sublistView(frame).setUint32(14, entry.key, Endian.little);
+      events.success({'type': 'report', 'value': frame});
+      await tester.pumpAndSettle();
+      expect(find.text(entry.value), findsOneWidget);
+    }
+    frame[1] |= 0x40;
+    events.success({'type': 'report', 'value': frame});
+    await tester.pumpAndSettle();
+    expect(find.text('Reserve reached'), findsOneWidget);
+    expect(find.text('100:03'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Charging shows time to full even below reserve', (tester) async {
     final events = await _connected(tester);
     final frame = ByteData.sublistView(_dischargeFrame())
@@ -692,9 +720,11 @@ void main() {
       ..setUint16(12, 1500, Endian.little);
     for (final entry in {
       0: '—', // Older firmware.
-      0x80000087: '2 h 15 min',
-      0x8000003c: '1 h',
-      0x80000023: '35 min',
+      0x80000087: '02:15',
+      0x8000003c: '01:00',
+      0x80000023: '00:35',
+      0x80000001: '00:01',
+      0x80000000 | 6005: '100:05',
       0x80000000: 'Full',
     }.entries) {
       frame.setUint32(14, entry.key, Endian.little);
