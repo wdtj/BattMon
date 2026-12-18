@@ -80,13 +80,13 @@ void tearDown() {}
 static void test_settings_round_trip() {
     BatteryEstimate battery;  // Initially unconfigured estimator.
     // Expected packet before setup, with no profile or charge estimate.
-    const BatterySettings empty{6, UINT8_MAX, 0, 0, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings empty{7, UINT8_MAX, 0, 0, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0};
     const auto initial = battery.settings();  // First read before any settings write.
     TEST_ASSERT_EQUAL_MEMORY(&empty, &initial, sizeof(empty));
-    TEST_ASSERT_FALSE(battery.applySettings({5, 2, 125500, 2134, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 0));
+    TEST_ASSERT_FALSE(battery.applySettings({5, 2, 125500, 2134, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 0));
 
     // Non-default values exercise every field through storage and readback.
-    const BatterySettings request{6, 2, 125500, 2134, 7589, 14250, 5020, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings request{7, 2, 125500, 2134, 7589, 14250, 5020, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 9800, 1010};
     TEST_ASSERT_TRUE(battery.applySettings(request, 0));
     TEST_ASSERT_TRUE(fabs(battery.remainingAh() - 125.5 * 0.7589) < 1e-9);
     TEST_ASSERT_FALSE(battery.hasGap());
@@ -100,30 +100,30 @@ static void test_settings_round_trip() {
 static void test_rejected_changes_leave_live_and_saved_estimates_intact() {
     BatteryEstimate battery;  // Live instance receiving the invalid writes.
     // Baseline settings that must survive every rejected update.
-    const BatterySettings original{6, 1, 100000, 5000, 8000, 14400, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings original{7, 1, 100000, 5000, 8000, 14400, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 9500, 1250};
     TEST_ASSERT_TRUE(battery.applySettings(original, 0));
     // Packets with invalid fields or incompatible combinations.
     const BatterySettings invalid[] = {
-        {9, 1, 100000, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, {5, 3, 100000, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 0, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},      {5, 1, 100000, 10000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 100000, 5000, 10001, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
+        {9, 1, 100000, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, {5, 3, 100000, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 0, 5000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},      {5, 1, 100000, 10000, 6000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 100000, 5000, 10001, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
         // A change of profile or capacity cannot keep the previous estimate.
-        {5, 0, 100000, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 100001, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
+        {5, 0, 100000, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 100001, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
         // The three detection fields must be valid together or all disabled.
-        {5, 1, 100000, 5000, UINT16_MAX, 0, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 100000, 5000, UINT16_MAX, 14400, 0, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 100000, 5000, UINT16_MAX, 14400, 4000, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 100000, 5000, UINT16_MAX, 18001, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
-        {5, 1, 100000, 5000, UINT16_MAX, 14400, 100001, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming},
+        {5, 1, 100000, 5000, UINT16_MAX, 0, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 100000, 5000, UINT16_MAX, 14400, 0, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 100000, 5000, UINT16_MAX, 14400, 4000, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 100000, 5000, UINT16_MAX, 18001, 4000, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
+        {5, 1, 100000, 5000, UINT16_MAX, 14400, 100001, 180, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0},
     };
     // Each request must fail before the estimator writes a new checkpoint.
     for (const auto& request : invalid) {
         TEST_ASSERT_FALSE(battery.applySettings(request, 1));
     }
     fixture::failWrites = true;
-    TEST_ASSERT_FALSE(battery.applySettings({5, 1, 100000, 3000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 2));
-    TEST_ASSERT_FALSE(battery.applySettings({5, 2, 200000, 2000, 9000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 3));
+    TEST_ASSERT_FALSE(battery.applySettings({5, 1, 100000, 3000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 2));
+    TEST_ASSERT_FALSE(battery.applySettings({5, 2, 200000, 2000, 9000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 3));
     TEST_ASSERT_EQUAL_UINT(1, fixture::writes);
     const auto live = battery.settings();  // In-memory settings after all failed updates.
     TEST_ASSERT_EQUAL_MEMORY(&original, &live, sizeof(original));
@@ -135,11 +135,11 @@ static void test_rejected_changes_leave_live_and_saved_estimates_intact() {
 
 static void test_reserve_edit_keeps_live_charge_and_discharge_history() {
     BatteryEstimate battery;  // Estimator with an established discharge history.
-    TEST_ASSERT_TRUE(battery.applySettings({5, 0, 100000, 5000, 8000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 0));
+    TEST_ASSERT_TRUE(battery.applySettings({5, 0, 100000, 5000, 8000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 0));
     constexpr int64_t interval = 30000000;  // One scheduled sample interval in microseconds.
     battery.update(-1, -1, interval, true, 12.5f, interval);
     const double remaining = 80.0 - 1.0 / 120.0;  // Expected Ah after 30 seconds at 1 A.
-    TEST_ASSERT_TRUE(battery.applySettings({5, 0, 100000, 2500, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, interval + 1));
+    TEST_ASSERT_TRUE(battery.applySettings({5, 0, 100000, 2500, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, interval + 1));
     TEST_ASSERT_TRUE(fabs(battery.remainingAh() - remaining) < 1e-9);
     TEST_ASSERT_TRUE(fabs(battery.hoursToReserve() - (remaining - 25.0)) < 1e-9);
     TEST_ASSERT_FALSE(battery.reserveReached());
@@ -147,10 +147,10 @@ static void test_reserve_edit_keeps_live_charge_and_discharge_history() {
     BatteryEstimate restarted;  // Checks that the edit persisted without rounding.
     restarted.restore();
     TEST_ASSERT_TRUE(fabs(restarted.remainingAh() - remaining) < 1e-9);
-    TEST_ASSERT_TRUE(restarted.applySettings({5, 0, 100000, 8000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 1));
+    TEST_ASSERT_TRUE(restarted.applySettings({5, 0, 100000, 8000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 1));
     TEST_ASSERT_TRUE(restarted.hasGap());
     TEST_ASSERT_TRUE(restarted.reserveReached());
-    TEST_ASSERT_TRUE(restarted.applySettings({5, 2, 200000, 2000, 10000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 2));
+    TEST_ASSERT_TRUE(restarted.applySettings({5, 2, 200000, 2000, 10000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 2));
     TEST_ASSERT_FALSE(restarted.hasGap());
     TEST_ASSERT_FALSE(restarted.reserveReached());
     TEST_ASSERT_TRUE(isnan(restarted.hoursToReserve()));
@@ -170,7 +170,7 @@ static void test_legacy_profile_default_gives_way_to_saved_reserve() {
     BatteryEstimate battery;  // First restore using the profile's reserve.
     battery.restore();
     TEST_ASSERT_EQUAL_UINT16(2000, battery.settings().reservePercent100);
-    TEST_ASSERT_TRUE(battery.applySettings({5, 2, 100000, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming}, 1));
+    TEST_ASSERT_TRUE(battery.applySettings({5, 2, 100000, 5000, UINT16_MAX, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0}, 1));
     BatteryEstimate restarted;  // Second restore using the saved override.
     restarted.restore();
     TEST_ASSERT_EQUAL_UINT16(5000, restarted.settings().reservePercent100);
@@ -200,7 +200,7 @@ struct Samples {
 };
 
 // AGM fixture starting at 70%, with a 14.4 V minimum and a 4 A tail limit for 60 s.
-constexpr BatterySettings detection{5, 1, 100000, 5000, 7000, 14400, 4000, 60, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+constexpr BatterySettings detection{5, 1, 100000, 5000, 7000, 14400, 4000, 60, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0};
 
 static void test_idle_is_symmetric_and_excludes_the_threshold() {
     TEST_ASSERT_TRUE(chargeDirection(NAN) == ChargeDirection::Unavailable);
@@ -378,7 +378,7 @@ static void test_criteria_change_starts_a_new_window() {
     run.at(0);
     run.at(30);
     // Lower the voltage threshold while preserving the live charge estimate.
-    const BatterySettings revised{5, 1, 100000, 5000, UINT16_MAX, 14200, 4000, 60, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings revised{5, 1, 100000, 5000, UINT16_MAX, 14200, 4000, 60, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0};
     TEST_ASSERT_TRUE(run.battery.applySettings(revised, 31000000));
     run.at(60);
     run.at(90);
@@ -401,7 +401,7 @@ static void test_v2_checkpoint_keeps_reserve_and_disables_detection() {
     Samples run;  // Migrated estimate exposed to qualifying samples.
     run.battery.restore();
     // Expected settings after migration with all three detection limits disabled.
-    const BatterySettings expected{6, 1, 100000, 3500, 7000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings expected{7, 1, 100000, 3500, 7000, 0, 0, 0, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 9500, 1250};
     const auto restored = run.battery.settings();  // First settings packet after migration.
     TEST_ASSERT_EQUAL_MEMORY(&expected, &restored, sizeof(expected));
     // Poll times in seconds extend past the suggested 180 s detection period.
@@ -409,7 +409,7 @@ static void test_v2_checkpoint_keeps_reserve_and_disables_detection() {
     TEST_ASSERT_TRUE(run.battery.hasGap());
     TEST_ASSERT_TRUE(run.battery.percent() < 100.0);
     // Upper bounds of the three full-charge fields, preserving the live charge.
-    const BatterySettings enabled{5, 1, 100000, 3500, UINT16_MAX, 18000, 100000, UINT16_MAX, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming};
+    const BatterySettings enabled{5, 1, 100000, 3500, UINT16_MAX, 18000, 100000, UINT16_MAX, fixture::defaultLimits, fixture::defaultChargeLimits, defaultTiming, 0, 0};
     TEST_ASSERT_TRUE(run.battery.applySettings(enabled, 211000000));
     BatteryEstimate restarted;  // Restore from the newly written version 3 record.
     restarted.restore();
@@ -638,8 +638,11 @@ static void test_fast_poll_during_pending_detections() {
 }
 
 #include "test_alert_journal.h"
+#include "test_pairings.h"
 #include "test_module_name.h"
 #include "test_initialization.h"
+#include "test_override.h"
+#include "test_calibration.h"
 #include "test_estimate_sleep.h"
 #include "test_monitor_sleep.h"
 #include "test_rested_voltage.h"
@@ -669,6 +672,8 @@ void setup() {
     UNITY_BEGIN();
     RUN_TEST(test_rested_voltage_lookup);
     runInitializationTests();
+    runOverrideTests();
+    runCalibrationTests();
     runEstimateSleepTests();
     runMonitorSleepTests();
     RUN_TEST(test_schedule_requires_stable_idle_and_respects_maximum);
@@ -679,6 +684,7 @@ void setup() {
     RUN_TEST(test_time_to_full_resets_on_invalid_idle_and_discharge);
     RUN_TEST(test_charge_time_format_and_wire_value);
     runAlertJournalTests();
+    runPairingTests();
     runModuleNameTests();
     RUN_TEST(test_alert_protocol);
     RUN_TEST(test_low_charge_latches_and_rearms);

@@ -125,6 +125,15 @@ Future<String?> _savePreset(
   }
 }
 
+String _presetDescription(_Settings settings) {
+  final bank =
+      '${_profiles[settings.profile]} · ${_decimal(settings.capacity / 1000)} Ah';
+  final factors = settings.factors;
+  if (factors == null) return bank;
+  return '$bank\nEfficiency ${_decimal(factors.efficiency / 100)}% · '
+      'Peukert ${_decimal(factors.peukert / 1000)}';
+}
+
 Future<_Preset?> _choosePreset(BuildContext context) async {
   final stored = await _readPresets(context);
   if (!context.mounted || stored == null) return null;
@@ -152,10 +161,11 @@ Future<_Preset?> _choosePreset(BuildContext context) async {
                   return ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(name),
+                    isThreeLine: settings?.factors != null,
                     subtitle: Text(
                       settings == null
                           ? 'Unreadable preset'
-                          : '${_profiles[settings.profile]} · ${_decimal(settings.capacity / 1000)} Ah',
+                          : _presetDescription(settings),
                     ),
                     onTap: settings == null
                         ? null

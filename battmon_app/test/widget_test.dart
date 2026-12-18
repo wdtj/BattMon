@@ -87,6 +87,112 @@ Map<String, Object> _alert(
 /// Each widget test uses its `tester` to drive Flutter and intercept Android
 /// events. Stream listeners ignore the unused subscription arguments.
 void main() {
+  const directory = {
+    'revision': 0xff000001,
+    'phones': [
+      {'id': 'C0FFEE', 'current': true},
+      {'id': '123ABC', 'current': false},
+    ],
+  };
+
+  Future<void> tapLabel(WidgetTester tester, String text) async {
+    await tester.ensureVisible(find.text(text));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(text));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> openPhones(
+    WidgetTester tester,
+    Future<Object?> Function(MethodCall) reply,
+  ) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('battmon/bluetooth'),
+      reply,
+    );
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tapLabel(tester, 'Paired phones');
+  }
+
+  testWidgets('Only another phone can be removed after explicit confirmation', (
+    tester,
+  ) async {
+    await _connected(tester);
+    final calls = <MethodCall>[];
+    await openPhones(tester, (call) async {
+      calls.add(call);
+      if (call.method == 'listPhones') return directory;
+      return {
+        'revision': 23,
+        'phones': [
+          {'id': 'C0FFEE', 'current': true},
+        ],
+      };
+    });
+    expect(calls.single.arguments, {'address': 'AA'});
+    expect(find.text('C0FFEE'), findsOneWidget);
+    expect(find.byTooltip('Remove phone C0FFEE'), findsNothing);
+    await tester.tap(find.byTooltip('Remove phone 123ABC'));
+    await tester.pumpAndSettle();
+    await tapLabel(tester, 'Cancel');
+    expect(calls, hasLength(1));
+    await tester.tap(find.byTooltip('Remove phone 123ABC'));
+    await tester.pumpAndSettle();
+    await tapLabel(tester, 'Remove 123ABC');
+    expect(calls.last.method, 'removePhone');
+    expect(calls.last.arguments, {
+      'address': 'AA',
+      'id': '123ABC',
+      'revision': 0xff000001,
+    });
+    expect(find.text('Removed phone 123ABC.'), findsOneWidget);
+    expect(find.text('Phone 123ABC'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'An unchanged phone list cannot confirm removal and disconnect cancels a pending choice',
+    (tester) async {
+      final events = await _connected(tester);
+      var removals = 0;
+      await openPhones(tester, (call) async {
+        if (call.method == 'removePhone') removals++;
+        return directory;
+      });
+      await tester.tap(find.byTooltip('Remove phone 123ABC'));
+      await tester.pumpAndSettle();
+      await tapLabel(tester, 'Remove 123ABC');
+      expect(find.textContaining('Could not verify'), findsOneWidget);
+      expect(find.byTooltip('Remove phone 123ABC'), findsNothing);
+      await tester.tap(find.byTooltip('Refresh phones'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Remove phone 123ABC'));
+      await tester.pumpAndSettle();
+      events.success({'type': 'status', 'value': 'idle'});
+      await tester.pumpAndSettle();
+      expect(find.text('Remove 123ABC'), findsNothing);
+      expect(removals, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Legacy monitor shows the unsupported reason without removal controls',
+    (tester) async {
+      await _connected(tester);
+      await openPhones(tester, (call) async {
+        throw PlatformException(
+          code: 'phones_unsupported',
+          message: 'Update firmware.',
+        );
+      });
+      expect(find.text('Update firmware.'), findsOneWidget);
+      expect(find.text('This phone'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('Connected monitors share a validated name and can reset it', (
     tester,
   ) async {

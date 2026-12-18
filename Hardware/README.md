@@ -96,7 +96,7 @@ For this PGA, signed ADC code times 0.000125 gives volts. The sensor's nominal s
 
 At zero current, sensor OUT is approximately 2.5 V and A0 approximately 1.5 V. A0 is approximately 1.125 V at -100 A and 1.875 V at +100 A. These are nominal values; measure zero rather than hardcoding 1.5 V. Tamura specifies 100 A nominal and a larger measuring range, but this design is documented/calibrated for +/-100 A. Do not treat a sensor range as a cable/fuse rating.
 
-Calibrate zero only when no current flows through the sensed cable. Power the monitor separately or account for its own battery consumption during that procedure. Then calibrate gain against a known current and voltage against a reliable meter. Store zero/gain in nonvolatile memory when firmware is added. Do not automatically zero during normal operation: that can erase a real battery current. Check charging/discharging sign.
+Use the [Feather USB calibration procedure](SENSOR_WIRING.md#feather-calibration-over-usb) to capture a confirmed zero, measure gain against a known current, persist the pair and verify voltage against a meter. The production firmware never automatically zeros the sensor. Verify both current directions after saving.
 
 Nominal ADC granularity is about 0.033 A/code. Actual accuracy is limited by sensor offset, hysteresis, temperature drift, noise, resistor tolerance and calibration. This sensor is not a precision instrument for integrating small standby loads over weeks. Normal voltage measurement is approximately 0-18 V; the divider's extra headroom is not approval to use a 48 V battery bank.
 

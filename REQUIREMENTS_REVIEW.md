@@ -1,10 +1,16 @@
 # BattMon requirements review
 
-Reviewed the working tree on 2026-12-17, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
+Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-After the initialization and deep-sleep changes, 44 host firmware tests and 43 Flutter tests passed. Flutter analysis, the Feather firmware build and the Android debug APK build succeeded. The two standalone Kotlin checks passed in the original review. Gradle did not discover them automatically. Physical sensors, power consumption, board wake and real phone interactions remain unverified.
+The pairing, calibration and battery settings changes passed 59 host firmware tests, 52 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. Physical sensors, power consumption, board wake and real phone interactions remain unverified.
+
+## Calibration and battery settings follow-up
+
+Run the [USB calibration procedure](Hardware/SENSOR_WIRING.md#feather-calibration-over-usb) on each assembly. Compare the readings with the instruments in both directions. Confirm that an invalid supply rejects a capture, voltage verification still works and cancelling a trial leaves the saved pair intact. Record the spread in counts to review the provisional capture limits. The [calibration tests](BattMonFirmware/test/test_battery_settings/test_calibration.h) use simulated inputs and RAM storage.
+
+Test the [battery factors](battmon_app/README.md#charge-and-discharge-factors) with simulated inputs. Record the profile, charge source, warnings and remaining Ah before updating. Check that an older checkpoint restores the profile defaults and keeps the original state. Use **Keep current** to change both factors. Verify the readback after sleep and a power cycle. For a 100 Ah bank at 70% with a 50% reserve, a steady +10 A at 80% efficiency gives about 3.75 hours to full. Starting again at 70%, a steady −20 A with exponent 1.5 gives about 0.5 hours to reserve. Check both projections before appreciable charge has moved. The [override tests](BattMonFirmware/test/test_battery_settings/test_override.h) exercise the calculations and migration.
 
 ## Battery initialization follow-up
 
@@ -32,8 +38,9 @@ The [clock and scheduling tests](BattMonFirmware/test/test_battery_settings/test
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
 2. **Verify deep sleep on the board.** Run the timing, reconnect and power checks above. Tune the advertising window using observed connection success and current draw.
-3. **Add pairing recovery and revocation.** Let a paired phone remove a peer. Provide a deliberate local clear-all action. Verify that removed phones lose access, pending alerts are retired, and battery settings and calibration survive.
-4. **Close configuration and calibration gaps.** Test an open settings form on phone B while A saves. Prevent B from overwriting newer settings silently. Document the calibration procedure and decide which profile parameters owners may override.
+3. **Verify pairing recovery and revocation.** Run the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check). Verify removal of an offline and a connected phone and check local recovery after losing all phones.
+4. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
+5. **Synchronize settings across phones and check radio power.** Test an open settings form on phone B while A saves. Prevent B from overwriting newer settings silently. Measure radio activity between events.
 
 ## Coverage by requirement
 
@@ -44,21 +51,21 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-000 | Bench | LCD sleep and adaptive polling exist. Measure whole-assembly battery input over full cycles for both display states and zero, one and two phones. Set a current budget. |
 | BM-001 | Present | main.cpp sampleMeasurements reads A1 using the 16× ratio in [BattMonAdc.h](Common/BattMonAdc.h). Compare against a meter over the specified range. |
 | BM-002 | Present | A0 counts are subtracted from calibrated zero and divided by gain. Verify both signs, range and conductor routing. |
-| BM-003 | Partial | main.cpp lines 92–132 seed and restore bench constants. The serial calibration command prints them. No in-device zero/gain adjustment was found. Verify zero, known load, voltage reference and persistence for each assembly. |
-| BM-004 | Present | main.cpp lines 209–232 gate current on A0 and A2 success and the 4.75–5.25 V supply window. Test both limits and confirm A1 remains available. |
+| BM-003 | Present | Calibration.h and the USB console capture confirmed zero and known signed current, save both together and compare a fresh A1 reading with a meter. Run the assembly checks above. |
+| BM-004 | Present | main.cpp readHallCounts and Calibration.h gate current on A0 and A2 success and the 4.75–5.25 V supply window. Test both limits and confirm A1 remains available. |
 | BM-005 | Present | ChargeDirection.h uses inclusive ±0.20 A boundaries. Net charge integration retains idle current. Tests cover symmetry and idle loads. |
 | BM-006 | Present | BatteryEstimate.h integrates corrected current and reports percent and Ah. Compare against reference charge cycles for each profile. |
 | BM-007 | Present | BatteryEstimate.h hoursToReserve uses charge above reserve and a smoothed discharge rate. Validate under changing loads. |
 | BM-008 | Present | MonitorTiming.h requires three stable idle samples within 0.05 A before extending 30 s polls up to the configured cap. Check burst-load error. |
 | BM-009 | Present | BatteryEstimate.h profiles and battery_settings.dart offer flooded, AGM and LiFePO₄. Confirm suitable defaults for the installed bank. |
-| BM-010 | Partial | Capacity and reserve are editable. Efficiency and Peukert exponent are fixed in BatteryEstimate.h lines 431–435. Clarify the scope of battery-specific overrides and show the relevant capacity rating basis. |
+| BM-010 | Present | Battery settings show the capacity rating basis and allow overrides for capacity, reserve, charge efficiency and Peukert exponent. Verify defaults, custom presets and readback on a second phone. |
 | BM-011 | Partial | BattMonBle.cpp supports two connections and 500–750 ms advertising. main.dart marks stale reports. Confirm concurrent delivery and radio sleep between events. |
 | BM-012 | Present | MonitorClock.h bridges monotonic timestamps across planned sleep using elapsed RTC ticks. main.cpp resumes the previous current sample only after checking retained state. Verify long-run timing and Ah. |
 | BM-013 | Present | detectFullCharge checks positive current below tail, voltage, continuity and duration. Tests cover interruptions and one-time synchronization. Pending startup depends on BM-014. |
 | BM-014 | Present | BatteryEstimate.h tracks pending, voltage-based and known starting points. RestedVoltage.h uses the Trojan 12 V tables after confirmation in battery_settings.dart. See the bench checks above. |
 | BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
 | BM-016 | Present | AlertJournal.h, BattMonBluetooth.kt and MonitoringService.kt handle per-phone pending events, acknowledgments and background delivery. Run the [two-phone bench check](battmon_app/README.md#two-phone-bench-check), including a power cycle. |
-| BM-017 | Partial | Timed pairing and bond checks exist. BattMonBle.cpp rejects out-of-window enrollment. No user-directed removal or local clear-all control was found. |
+| BM-017 | Present | Paired phones can list peer codes and remove a different phone with confirmation and readback. Pairings.h and main.cpp handle the local D0 + D1 hold and separate D2 confirmation. Verify on real devices. |
 | BM-018 | Partial | Settings are validated, saved and read back by the writer. BattMonBle.cpp processRequests sends a report after edits. No refresh of another phone’s open settings form was found. Test conflicting edits. |
 | BM-019 | Present | main.cpp updateDisplay sleeps the panel, disables the backlight and consumes the wake press. Check all buttons, pairing countdown and monitoring with the display off. |
 | BM-020 | Present | sampleMeasurements multiplies same-poll voltage and signed current. Invalid inputs leave power unavailable. Verify both signs and each failed channel. |

@@ -9,6 +9,7 @@
 #include "ModuleName.h"
 #include "ChargeTime.h"
 #include "MonitorClock.h"
+#include "Pairings.h"
 
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -23,6 +24,13 @@ constexpr char reportId[] = "6fc1c0a1-38de-4be4-bc17-c459c77d9960";  ///< Read a
 constexpr char settingsId[] = "6fc1c0a2-38de-4be4-bc17-c459c77d9960";  ///< Settings characteristic UUID.
 constexpr char alertsId[] = "6fc1c0a3-38de-4be4-bc17-c459c77d9960";
 constexpr char nameId[] = "6fc1c0a4-38de-4be4-bc17-c459c77d9960";
+constexpr char phonesId[] = "6fc1c0a5-38de-4be4-bc17-c459c77d9960";
+using Address = AlertJournal::Address;
+using Directory = PhoneDirectory<Address, AlertJournal::maxPeers>;
+Directory directory;
+std::atomic<bool> reenrolled{false};
+std::atomic<bool> removing{false};
+ClearStatus localStatus = ClearStatus::Idle;
 constexpr size_t maxConnections = 2;
 constexpr int64_t secondUs = 1000000;  ///< Microseconds per second.
 constexpr int64_t reconnectWindowUs = 5 * secondUs;
@@ -66,6 +74,8 @@ enum Attribute {
     AlertsValue,
     NameDeclaration,
     NameValue,
+    PhonesDeclaration,
+    PhonesValue,
     AttributeCount        ///< Number of entries expected from Bluedroid.
 };
 /// State of the report characteristic update.
@@ -91,6 +101,7 @@ unsigned connected = 0;
 int64_t startRetryUs = 0;
 int64_t stayAwakeUntilUs = 0;
 bool stopOutstanding = false;  // A late stop event must never confirm a later pause.
+std::atomic<bool> deferredReport{false}; // Only re-send if removal actually interrupted a report.
 uint8_t latestFrame[frameSize]{1};    ///< Latest loop-owned frame. Bluedroid copies it on submission.
 bool reportDirty = false;              ///< Loop-owned flag for a report awaiting submission.
 std::atomic<uint16_t> reportHandle{0};  ///< Callback publishes the handle to the loop once allocated.
@@ -107,6 +118,7 @@ uint8_t reportProperties = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_
 uint8_t serviceUuid[16]{};  ///< Binary service UUID in Bluetooth byte order.
 uint8_t reportUuid[16]{};   ///< Binary report UUID in Bluetooth byte order.
 uint8_t nameUuid[16]{};
+uint8_t phonesUuid[16]{};
 uint8_t alertsUuid[16]{};
 uint8_t settingsUuid[16]{};  ///< Binary settings UUID in Bluetooth byte order.
 /// Phones can read the current settings and write a replacement with a response.
@@ -147,11 +159,16 @@ const esp_gatts_attr_db_t attributes[] = {
     {{ESP_GATT_RSP_BY_APP}, {sizeof(nameUuid), nameUuid,
                             ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
                             ModuleName::maxPacket, 0, nullptr}},
+    {{ESP_GATT_AUTO_RSP}, {2, reinterpret_cast<uint8_t*>(&declarationUuid), ESP_GATT_PERM_READ,
+                          1, 1, &readWriteProperties}},
+    {{ESP_GATT_RSP_BY_APP}, {sizeof(phonesUuid), phonesUuid,
+                            ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
+                            Directory::maxBytes, 0, nullptr}},
 };
 static_assert(sizeof(attributes) / sizeof(attributes[0]) == AttributeCount, "Invalid GATT table");
 
-// GAP and GATTS events run on the Bluedroid callback task. Only that task owns
-// connection and subscription state, including when it queues notifications.
+// GAP and GATTS events run on the Bluedroid callback task. The measurement
+// loop inspects link IDs, sessions and addresses only while holding stateLock.
 uint16_t handles[AttributeCount]{};  ///< Native handles returned at attribute table creation.
 bool serviceStarted = false;       ///< The service can answer GATT discovery once set.
 bool hasReport = false;             ///< The first report commit is complete and advertising can start.
@@ -162,7 +179,9 @@ struct Peer {
     int64_t subscribeDeadlineUs = 0;   ///< Deadline for a descriptor write, or zero once verified.
     int64_t enrollmentDeadlineUs = 0;  ///< Window captured at passkey display, or zero with no pending bond.
     bool subscribed = false;           ///< Latest accepted notification setting for this connection.
+    uint32_t session = 0;
 };
+uint32_t nextSession = 0;
 Peer peers[maxConnections];
 std::atomic<bool> bondsChanged{true};
 int64_t retryBondsAt = 0;  ///< Loop-owned deadline for retrying the bond directory.
@@ -176,7 +195,7 @@ void enableAdvertising() {
 
 void serviceAdvertising(int64_t now) {
     portENTER_CRITICAL(&stateLock);
-    const bool start = connected < maxConnections && now >= startRetryUs &&
+    const bool start = !removing && connected < maxConnections && now >= startRetryUs &&
                        (advertisingState == Advertising::Ready || advertisingState == Advertising::Starting);
     if (start) {
         advertisingState = Advertising::Starting;
@@ -223,7 +242,22 @@ struct Request {
     uint16_t length;
     esp_bd_addr_t address;
     uint8_t value[sizeof(BatterySettings)];
+    uint32_t session;
 };
+// Only the measurement loop owns this operation. GAP reports completion
+// under stateLock so an unrelated callback cannot acknowledge a deletion.
+struct Removal {
+    bool all;
+    bool started;
+    Address target;
+    Request caller;
+    int64_t deadline;
+    int64_t retryAt;
+};
+Removal removal{};
+enum class Erase { Idle, Sent, Success, Failure };
+Erase eraseState = Erase::Idle;
+Address erasing{};
 static_assert(ModuleName::maxPacket <= sizeof(BatterySettings) && alertProtocol::frameSize <= sizeof(BatterySettings), "Increase request buffer");
 
 // ATT transactions are serialized per connection, but two phones may read or
@@ -237,6 +271,7 @@ RequestSlot requests[maxConnections];  // Shared under stateLock.
 void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data, bool write) {
     const uint16_t handle = write ? data.write.handle : data.read.handle;
     const Attribute attribute = handle == handles[SettingsValue] ? SettingsValue :
+                                handle == handles[PhonesValue] ? PhonesValue :
                                 handle == handles[AlertsValue] ? AlertsValue : NameValue;
     if (handle != handles[attribute]) return;
     if (write ? !data.write.need_rsp : !data.read.need_rsp) return;
@@ -244,20 +279,26 @@ void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data,
     const uint32_t transaction = write ? data.write.trans_id : data.read.trans_id;
     const uint16_t offset = write ? data.write.offset : data.read.offset;
     const size_t maximum = attribute == AlertsValue ? alertProtocol::frameSize :
+                           attribute == PhonesValue ? (write ? Directory::commandBytes : Directory::maxBytes) :
                            attribute == NameValue ? ModuleName::maxPacket : sizeof(BatterySettings);
     const uint16_t length = write ? data.write.len : 0;
     Peer* peer = findPeer(connection);
     esp_gatt_status_t status = ESP_GATT_OK;
     if (!peer || !peer->subscribed || peer->enrollmentDeadlineUs) {
         status = ESP_GATT_INSUF_AUTHORIZATION;
+    } else if (removing) {
+        status = ESP_GATT_BUSY;
     } else if (write && data.write.is_prep) {
         status = ESP_GATT_REQ_NOT_SUPPORTED;
     } else if (offset > maximum || (write && offset != 0)) {
         status = ESP_GATT_INVALID_OFFSET;
-    } else if (write && (length > maximum || !length || (attribute != NameValue && length != maximum))) {
+    } else if (write && (length > maximum || !length ||
+               (attribute == SettingsValue
+                    ? !BatterySettings::validPacketSize(data.write.value[0], length)
+                    : attribute != NameValue && length != maximum))) {
         status = ESP_GATT_INVALID_ATTR_LEN;
     } else {
-        Request request{interface, connection, transaction, offset, write, attribute, length, {}, {}};
+        Request request{interface, connection, transaction, offset, write, attribute, length, {}, {}, peer->session};
         memcpy(request.address, peer->address, sizeof(request.address));
         if (write) memcpy(request.value, data.write.value, length);
         RequestSlot& slot = requests[peer - peers];
@@ -312,6 +353,14 @@ void handleGap(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* data) {
         return;
     }
     if (event == ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT || event == ESP_GAP_BLE_CLEAR_BOND_DEV_COMPLETE_EVT) {
+        if (event == ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT) {
+            const auto& result = data->remove_bond_dev_cmpl;
+            portENTER_CRITICAL(&stateLock);
+            if (eraseState == Erase::Sent && !memcmp(result.bd_addr, erasing.bytes, sizeof(erasing.bytes))) {
+                eraseState = result.status == ESP_BT_STATUS_SUCCESS ? Erase::Success : Erase::Failure;
+            }
+            portEXIT_CRITICAL(&stateLock);
+        }
         bondsChanged = true;
         return;
     }
@@ -346,6 +395,7 @@ void handleGap(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* data) {
         if (peer.enrollmentDeadlineUs == pairingDeadlineUs) {
             pairingPasskey = noPasskey;
             if (accepted) {
+                reenrolled = true;
                 pairingDeadlineUs = 0;
             }
         }
@@ -403,7 +453,7 @@ void writeSubscription(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& 
     }
     esp_gatt_status_t status = ESP_GATT_OK;  ///< ATT result of validating the subscription.
     Peer* peer = findPeer(request.conn_id);
-    if (!peer || peer->enrollmentDeadlineUs != 0 ||
+    if (removing || !peer || peer->enrollmentDeadlineUs != 0 ||
         (peer->subscribeDeadlineUs != 0 && esp_timer_get_time() >= peer->subscribeDeadlineUs)) {
         status = ESP_GATT_INSUF_AUTHORIZATION;
     } else if (request.is_prep) {
@@ -454,6 +504,10 @@ void reportUpdated(esp_gatt_if_t interface) {
             (peer.enrollmentDeadlineUs && pairingSeconds() == 0))) {
             disconnectPeer(peer);
         } else if (fresh && peer.subscribed) {
+            if (removing) {
+                deferredReport = true;
+                continue;
+            }
             uint8_t frame[frameSize];
             memcpy(frame, value, sizeof(frame));
             esp_ble_gatts_send_indicate(interface, peer.id, handles[ReportValue], sizeof(frame), frame, false);
@@ -486,20 +540,23 @@ void handleGatts(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_ble_ga
             }
             break;
         case ESP_GATTS_CONNECT_EVT: {
+            Peer* peer = findPeer(noConnection);
             portENTER_CRITICAL(&stateLock);
             ++connected;
+            if (peer) {
+                peer->id = data->connect.conn_id;
+                peer->session = ++nextSession;
+                memcpy(peer->address, data->connect.remote_bda, sizeof(peer->address));
+            }
             // A new link stops connectable advertising. If a pause is in
             // progress let its completion arrive before restarting.
             if (advertisingState != Advertising::Stopping) advertisingState = Advertising::Ready;
             startRetryUs = 0;
             portEXIT_CRITICAL(&stateLock);
-            Peer* peer = findPeer(noConnection);
-            if (!peer) {
+            if (!peer || removing) {
                 esp_ble_gap_disconnect(data->connect.remote_bda);
                 break;
             }
-            peer->id = data->connect.conn_id;
-            memcpy(peer->address, data->connect.remote_bda, sizeof(peer->address));
             peer->subscribeDeadlineUs = esp_timer_get_time() + subscribeTimeoutUs;
             awaitingSubscription = true;
             break;
@@ -514,10 +571,10 @@ void handleGatts(esp_gatts_cb_event_t event, esp_gatt_if_t interface, esp_ble_ga
                 if (peer->enrollmentDeadlineUs && peer->enrollmentDeadlineUs == pairingDeadlineUs) {
                     pairingPasskey = noPasskey;
                 }
+                *peer = Peer{};
             }
             portEXIT_CRITICAL(&stateLock);
             if (!peer) break;
-            *peer = Peer{};
             checkSubscriptionDeadlines();
             break;
         }
@@ -559,7 +616,6 @@ void writeLittleEndian(uint8_t* field, uint32_t value, size_t width) {
 // the saved bond address or its resolved identity on a later connection.
 // Keep only addresses in the directory, never duplicate bond keys in NVS.
 AlertJournal journal;
-using Address = AlertJournal::Address;
 Address identities[AlertJournal::maxPeers]{};
 Address aliases[AlertJournal::maxPeers]{};
 size_t identityCount = 0;
@@ -594,6 +650,7 @@ bool refreshBonds() {
     }
     memset(bonds, 0, sizeof(bonds));
     if (!journal.setPeers(unique, size)) return false;
+    directory.update(unique, size, esp_random(), reenrolled.exchange(false));
     identityCount = count;
     return true;
 }
@@ -629,6 +686,111 @@ void reply(const Request& request, esp_gatt_status_t status, const uint8_t* valu
     }
     esp_ble_gatts_send_response(request.interface, request.connection, request.transaction,
                                 status, value ? &response : nullptr);
+}
+
+bool callerConnected(const Request& request) {
+    portENTER_CRITICAL(&stateLock);
+    const Peer* peer = findPeer(request.connection);
+    const bool match = peer && peer->session == request.session;
+    portEXIT_CRITICAL(&stateLock);
+    return match;
+}
+
+void finishRemoval(bool success) {
+    portENTER_CRITICAL(&stateLock);
+    eraseState = Erase::Idle;
+    portEXIT_CRITICAL(&stateLock);
+    removing = false;
+    bondsChanged = true;
+    if (removal.all) {
+        localStatus = success ? ClearStatus::Cleared : ClearStatus::Failed;
+    } else if (callerConnected(removal.caller)) {
+        reply(removal.caller, success ? ESP_GATT_OK : ESP_GATT_ERR_UNLIKELY);
+    }
+}
+
+// Disconnect before deleting the link keys. A bond may have multiple saved
+// aliases. Wait for each GAP completion, then re-enumerate and reconcile the
+// durable alert journal before acknowledging the operation.
+void serviceRemoval() {
+    const int64_t now = esp_timer_get_time();
+    if (now >= removal.deadline) return finishRemoval(false);
+    if (now < removal.retryAt) return;
+    removal.retryAt = now + 50000;
+    portENTER_CRITICAL(&stateLock);
+    const Erase status = eraseState;
+    portEXIT_CRITICAL(&stateLock);
+    if (status == Erase::Sent) return;
+    if (status == Erase::Failure) return finishRemoval(false);
+    if (!refreshBonds()) return;
+    // Revalidate before changing anything. A pairing could have completed
+    // between the original request and this pass through the measurement loop.
+    if (!removal.all && !removal.started) {
+        const auto& request = removal.caller;
+        Address target{};
+        if (!callerConnected(request) ||
+            directory.select(identityFor(request.address), request.value, request.length, target) !=
+                Directory::Result::Ok ||
+            memcmp(&target, &removal.target, sizeof(target))) return finishRemoval(false);
+    }
+
+    Address kick[maxConnections]{};
+    size_t count = 0;
+    bool unknownLink = false;
+    portENTER_CRITICAL(&stateLock);
+    for (const Peer& peer : peers) {
+        if (peer.id == noConnection || (!removal.all && peer.session == removal.caller.session)) continue;
+        const uint8_t* id = identityFor(peer.address);
+        if (!removal.all && !id) {
+            unknownLink = true;
+            break;
+        }
+        if (removal.all || !memcmp(id, removal.target.bytes, sizeof(Address))) {
+            memcpy(kick[count++].bytes, peer.address, sizeof(Address));
+        }
+    }
+    portEXIT_CRITICAL(&stateLock);
+    // A connecting peer can precede the bond directory. Never guess whom
+    // to disconnect. Retry until resolved or the operation times out.
+    if (unknownLink) return;
+    for (size_t i = 0; i < count; ++i) esp_ble_gap_disconnect(kick[i].bytes);
+    if (count) return;
+
+    for (size_t i = 0; i < identityCount; ++i) {
+        if (!removal.all && memcmp(identities[i].bytes, removal.target.bytes, sizeof(Address))) continue;
+        // Allow time for the controller's directory to reflect the event.
+        if (status == Erase::Success && !memcmp(aliases[i].bytes, erasing.bytes, sizeof(Address))) return;
+        portENTER_CRITICAL(&stateLock);
+        erasing = aliases[i];
+        eraseState = Erase::Sent;
+        portEXIT_CRITICAL(&stateLock);
+        removal.started = true;
+        if (esp_ble_remove_bond_device(erasing.bytes) != ESP_OK) finishRemoval(false);
+        return;
+    }
+    finishRemoval(true);
+}
+
+void servePhones(const Request& request) {
+    if (!refreshBonds()) return reply(request, ESP_GATT_ERR_UNLIKELY);
+    const uint8_t* caller = identityFor(request.address);
+    if (!request.write) {
+        uint8_t list[Directory::maxBytes]{};
+        const size_t size = directory.encode(caller, list);
+        if (!size) return reply(request, ESP_GATT_INSUF_AUTHORIZATION);
+        return reply(request, ESP_GATT_OK, list, size);
+    }
+    Address target{};
+    switch (directory.select(caller, request.value, request.length, target)) {
+        case Directory::Result::Invalid: return reply(request, ESP_GATT_INVALID_PDU);
+        case Directory::Result::Denied: return reply(request, ESP_GATT_INSUF_AUTHORIZATION);
+        case Directory::Result::Stale: return reply(request, static_cast<esp_gatt_status_t>(0x9f));
+        case Directory::Result::Ok: break;
+    }
+    if (!callerConnected(request)) return;
+    if (pairingSeconds()) return reply(request, ESP_GATT_BUSY);
+    removal = {false, false, target, request, esp_timer_get_time() + 10 * secondUs, 0};
+    removing = true;
 }
 
 void serveAlerts(const Request& request) {
@@ -692,10 +854,12 @@ void begin(const BatteryEstimate& estimate) {
     BLEUUID report(reportId);      ///< Parsed UUID for the report characteristic.
     BLEUUID alerts(alertsId);
     BLEUUID name(nameId);
+    BLEUUID phones(phonesId);
     BLEUUID settings(settingsId);  ///< Parsed UUID for the settings characteristic.
     memcpy(serviceUuid, service.getNative()->uuid.uuid128, sizeof(serviceUuid));
     memcpy(reportUuid, report.getNative()->uuid.uuid128, sizeof(reportUuid));
     memcpy(nameUuid, name.getNative()->uuid.uuid128, sizeof(nameUuid));
+    memcpy(phonesUuid, phones.getNative()->uuid.uuid128, sizeof(phonesUuid));
     memcpy(alertsUuid, alerts.getNative()->uuid.uuid128, sizeof(alertsUuid));
     memcpy(settingsUuid, settings.getNative()->uuid.uuid128, sizeof(settingsUuid));
 
@@ -761,6 +925,7 @@ void update() {
     const uint16_t handle = reportHandle.load();  ///< Report attribute handle, zero until registration.
     const int64_t now = esp_timer_get_time();  ///< Current monotonic time in microseconds.
     serviceAdvertising(now);
+    if (!removing && deferredReport.exchange(false)) reportDirty = true;
     const AttributeUpdate state = attributeUpdate.load();  ///< Snapshot of the last submission's state.
     /// A timeout check or retry is due even if no new report has been queued.
     const bool checkDue = now >= nextCheckUs &&
@@ -783,7 +948,7 @@ void update() {
 // The measurement loop owns pending reports and flash work. Only the
 // Bluedroid callbacks change link count or confirm advertising transitions.
 static bool readyForSleep(Advertising required) {
-    if (reportDirty || attributeUpdate != AttributeUpdate::Idle || !alertsSaved ||
+    if (removing || reportDirty || attributeUpdate != AttributeUpdate::Idle || !alertsSaved ||
         bondsChanged || retryBondsAt) return false;
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&stateLock);
@@ -860,6 +1025,10 @@ bool shutdownForSleep() {
 }
 
 bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(uint8_t)) {
+    if (removing) {
+        serviceRemoval();
+        return false;
+    }
     if (bondsChanged.exchange(false) || (retryBondsAt && esp_timer_get_time() >= retryBondsAt)) {
         retryBondsAt = refreshBonds() ? 0 : esp_timer_get_time() + secondUs;
     }
@@ -878,8 +1047,11 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
             slot.pending = false;
         }
         portEXIT_CRITICAL(&stateLock);
-        if (!pending) continue;
-        if (request.attribute == NameValue) {
+        if (!pending || !callerConnected(request)) continue;
+        if (request.attribute == PhonesValue) {
+            servePhones(request);
+            return false;
+        } else if (request.attribute == NameValue) {
             if (request.write) {
                 const bool saved = moduleName.apply(request.value, request.length);
                 if (saved) updateAdvertisedName();
@@ -892,19 +1064,19 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
         } else if (request.attribute == AlertsValue) {
             serveAlerts(request);
         } else if (request.write) {
-            BatterySettings settings;
-            memcpy(&settings, request.value, sizeof(settings));
+            BatterySettings settings{};
+            memcpy(&settings, request.value, request.length);
             // Application ATT errors distinguish a rejected starting point from
             // a transport failure or a failed flash commit on the phone.
             double restedPercent = NAN;
-            if (settings.version == 6 && settings.chargePercent100 == BatteryEstimate::restedCharge) {
+            if (settings.version >= 6 && settings.chargePercent100 == BatteryEstimate::restedCharge) {
                 restedPercent = measureRestedPercent(settings.profile);
                 if (!isfinite(restedPercent)) {
                     reply(request, static_cast<esp_gatt_status_t>(0x9d));
                     return false;
                 }
             }
-            if (settings.version == 6 && !settings.detectionSeconds &&
+            if (settings.version >= 6 && !settings.detectionSeconds &&
                 (settings.chargePercent100 == BatteryEstimate::waitForFull ||
                  (settings.chargePercent100 == BatteryEstimate::keepCharge && estimate.pending()))) {
                 reply(request, static_cast<esp_gatt_status_t>(0x9e));
@@ -921,7 +1093,19 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
     return false;
 }
 
+ClearStatus clearStatus() { return localStatus; }
+
+bool clearPairings() {
+    if (removing) return false;
+    stopPairing();
+    removal = {true, false, {}, {}, esp_timer_get_time() + 15 * secondUs, 0};
+    localStatus = ClearStatus::Clearing;
+    removing = true;
+    return true;
+}
+
 void startPairing() {
+    if (removing) return;
     /// Monotonic expiration time in microseconds for the new pairing window.
     const int64_t deadline = esp_timer_get_time() + pairingDurationUs;
     portENTER_CRITICAL(&stateLock);

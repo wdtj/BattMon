@@ -46,9 +46,26 @@ sensor_supply_volts = A2_volts / 0.6
 current_amps = direction_sign * (A0_volts - zero_A0_volts) / 0.00375
 ```
 
-Measure and store zero_A0_volts with no current in the sensed cable. Nominally it is about 1.5 V, but actual offset must be calibrated. Calibrate gain against a reference after zero. Supply monitoring is diagnostic; the old ACS758 ratio formula is retired. Reject sensor measurements if its supply is invalid or disconnected. This calculation is guidance for future firmware; no firmware is included.
+The [Feather firmware](../BattMonFirmware/src/main.cpp) uses the measured zero and gain in ADC counts. With the installed orientation, charging decreases the A0 count. The current calculation is `(zero_counts - A0_counts) / counts_per_amp`. Each current sample requires an A2 supply reading from 4.75 to 5.25 V and an A0 reading from 1 to 2 V. A1 remains independent.
 
 The Tamura VREF pin remains unused, as specified when an external reference is not applied. Offset, temperature drift and magnetic hysteresis limit small-current accuracy even with the high-resolution ADC. Recheck zero after installation or significant overloads, under a confirmed zero-current condition.
+
+### Feather calibration over USB
+
+Use the production firmware and a reference instrument on a test setup. Capture both current points on the same assembly. Open its USB serial console at 115200 baud with a newline after each command. Wake the Feather with a button if USB has disappeared. Type `help` for a command list.
+
+1. Send `c` and record the active zero and gain. The initial bench fit is 11925.343 counts and 29.73517 counts/A. Record the battery settings and charge before testing.
+2. Confirm independently that **no current flows through the sensed conductor**, including any monitor load. An Idle indication can include real current. Send `zero confirm` and check the proposed zero.
+3. With a steady, independently measured current, send `gain` followed by the signed reading in amperes. For a measured 1.000 A discharge use `gain -1.000`. For a measured 1.001 A charge use `gain +1.001`. Use the actual reading for one of these directions. The console prints the proposed zero and gain together.
+4. Review both values. Send `apply` to save the pair to the Feather, or `abort` to discard them. A new zero replaces the trial. A failed gain capture requires another gain capture. Each successful capture keeps the board awake for up to five minutes for the next step. Expiry and power loss discard the trial. Regular monitoring continues using the active calibration until a successful save.
+5. Compare the displayed zero and both current directions against reference readings. For the voltage check send `verify 12.640` if the meter reads 12.640 V. Substitute the actual reading from 0 to 18 V. The console reports a fresh battery voltage and the difference in volts (BattMon minus meter). Record the error at several points. The divider stays at 16:1.
+6. Cycle power and check `c` again. Verify the same zero and gain after a scheduled sleep. Check the readings against the reference again and record the measured errors. The project has yet to set acceptance tolerances.
+
+The [capture checks](../BattMonFirmware/src/Calibration.h) use 16 fresh A0/A2 pairs per point. Any failed conversion, invalid sensor reading or spread over six A0 counts rejects the capture. The provisional input limits are 11000–13000 counts for zero, 1–100 A for the absolute reference and 15–45 counts/A for positive gain. A rejected capture or failed write leaves the active fit in place. Confirm direction and stability before retrying.
+
+Only the confirmed pair goes into the `current-cal-v1` record. A successful change starts a fresh measurement interval, marks an unmeasured gap and restarts the full-charge and voltage detection timers. It preserves accumulated Ah and existing warning states. The phone's battery presets never include sensor calibration.
+
+### Sensor and carrier references
 
 Source: https://www.tamuracorp.com/global/products/download/pdf/L37SxxxS05_en.pdf — connector drawing on page 3, electrical specifications on page 2.
 

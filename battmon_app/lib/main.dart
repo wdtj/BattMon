@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'battmon_report.dart';
 import 'battery_settings.dart';
+import 'paired_phones.dart';
 
 /// Starts the BattMon Flutter app.
 void main() => runApp(const MyApp());
@@ -94,7 +95,7 @@ class _MonitorScreenState extends State<MonitorScreen>
   /// Whether the latest sample expired while the phone was connected.
   bool _stale = false;
 
-  /// Active battery form, retained so a disconnect can immediately close it.
+  /// Active monitor settings page, closed when its connection ends.
   MaterialPageRoute<bool>? _settingsRoute;
 
   /// Listens for Bluetooth events while the screen is mounted on Android.
@@ -164,6 +165,7 @@ class _MonitorScreenState extends State<MonitorScreen>
           _connect(last);
         }
       case 'status':
+        final previousAddress = _selectedAddress;
         setState(() {
           _status = event['value'] as String;
           if (_status == 'connected') {
@@ -177,10 +179,11 @@ class _MonitorScreenState extends State<MonitorScreen>
             _nameSupported = null;
           }
         });
-        // Capture the active form route before a disconnect can close it.
+        // Never carry a settings form or removal confirmation to another monitor.
         final route = _settingsRoute;
-        if (_status != 'connected' && route != null && route.isActive) {
-          // A settings form belongs only to the connection it was opened on.
+        if ((_status != 'connected' || previousAddress != _selectedAddress) &&
+            route != null &&
+            route.isActive) {
           Navigator.of(context).removeRoute(route);
         }
       case 'device':
@@ -321,15 +324,11 @@ class _MonitorScreenState extends State<MonitorScreen>
     _stale = false;
   }
 
-  Future<void> _openBatterySettings() async {
+  Future<void> _openSettingsPage(Widget page) async {
     if (_settingsRoute != null || _status != 'connected') return;
-    // A single route ties the settings form to this connection.
-    final route = MaterialPageRoute<bool>(
-      // The form obtains its own context, so the builder context is unused.
-      builder: (_) => const BatterySettingsScreen(),
-    );
+    final route = MaterialPageRoute<bool>(builder: (_) => page);
     _settingsRoute = route;
-    // Only a confirmed write returns true. Dismissing the form returns null.
+    // Only the battery settings form returns true after a verified save.
     final saved = await Navigator.of(context).push(route);
     _settingsRoute = null;
     if (mounted && saved == true) {
@@ -542,6 +541,7 @@ class _MonitorScreenState extends State<MonitorScreen>
               trailing: const Icon(Icons.chevron_right),
               onTap: () => _connect(device.key),
             ),
+        const PairingRecoveryHelp(),
       ],
     ];
   }
@@ -649,7 +649,9 @@ class _MonitorScreenState extends State<MonitorScreen>
                       : 'Connect to edit battery settings.',
                 ),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: connected ? _openBatterySettings : null,
+                onTap: connected
+                    ? () => _openSettingsPage(const BatterySettingsScreen())
+                    : null,
               ),
               if (_notificationsEnabled != null)
                 ListTile(
@@ -675,6 +677,27 @@ class _MonitorScreenState extends State<MonitorScreen>
                 ),
               const Divider(height: 40),
               ..._connectionControls(context),
+              if (_selectedAddress case final String address when connected)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.phonelink_outlined),
+                  title: const Text(
+                    'Paired phones',
+                    style: TextStyle(fontSize: 20),
+                  ),
+                  subtitle: const Text('Manage access to this monitor'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _openSettingsPage(
+                    PairedPhonesScreen(
+                      address: address,
+                      monitor:
+                          _nicknames[address] ??
+                          _paired[address] ??
+                          _devices[address] ??
+                          address,
+                    ),
+                  ),
+                ),
             ],
           ),
         ),

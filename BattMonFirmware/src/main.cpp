@@ -19,8 +19,10 @@
 #include "../../Common/BattMonAdc.h"
 #include "BatteryEstimate.h"
 #include "BattMonBle.h"
+#include "Calibration.h"
 #include "ChargeTime.h"
 #include "MonitorClock.h"
+#include "Pairings.h"
 #include "RestedVoltage.h"
 
 // C++11 requires storage for these constants declared in BatteryEstimate.h.
@@ -67,6 +69,8 @@ uint32_t lastActivityMs = 0;
 uint32_t pairPressedMs = 0;
 /// True while an awake-screen Pair press can still trigger a long hold.
 bool pairHoldPending = false;
+PairingControls recovery;
+using Stage = PairingControls::Stage;
 
 /// Debounces one digital input and emits one event per press.
 struct Button {
@@ -112,19 +116,10 @@ Button nextButton{1, HIGH};
 /// Active-high D2 input used to open pairing with a long press.
 Button pairButton{2, HIGH};
 
-/// Converts the Hall ADC count to signed battery current.
-struct CurrentCalibration {
-    /// ADC counts measured at zero net current.
-    float zeroCounts;
-    /// Positive gain in ADC counts per ampere. Counts decrease during charge.
-    float countsPerAmp;
-};
-
-/// Bench fallback fit to mean A0 counts of 11925.5 at 0 A, 11955 at -1.000 A,
-/// and 11895.5 at +1.001 A on this carrier.
-constexpr CurrentCalibration benchCalibration{11925.343f, 29.73517f};
 /// Calibration used for samples after setup loads or seeds NVS.
 CurrentCalibration currentCalibration = benchCalibration;
+CalibrationSession calibration;
+int64_t usbAwakeUntilUs = 0;  // Let the host receive replies even with the panel asleep.
 /// Serial diagnostic label indicating how the active calibration was obtained.
 const char* calibrationSource = "bench fallback";
 
@@ -135,17 +130,10 @@ void loadCurrentCalibration() {
         return;
     }
 
-    constexpr char key[] = "current-cal-v1";  // Versioned calibration key in NVS.
-    CurrentCalibration saved{};  // Candidate zero and gain, validated together.
-    if (preferences.getBytesLength(key) == sizeof(saved) &&
-        preferences.getBytes(key, &saved, sizeof(saved)) == sizeof(saved) &&
-        isfinite(saved.zeroCounts) && saved.zeroCounts >= 0.0f && saved.zeroCounts <= INT16_MAX &&
-        isfinite(saved.countsPerAmp) && saved.countsPerAmp > 0.0f) {
-        currentCalibration = saved;
+    if (currentCalibration.load(preferences)) {
         calibrationSource = "loaded from NVS";
-    } else if (preferences.putBytes(key, &benchCalibration, sizeof(benchCalibration)) ==
-               sizeof(benchCalibration)) {
-        calibrationSource = "saved to NVS";
+    } else if (!preferences.isKey("current-cal-v1") && benchCalibration.save(preferences)) {
+        calibrationSource = "bench fit saved to NVS";
     }
     preferences.end();
 }
@@ -243,7 +231,7 @@ struct SleepSnapshot {
 };
 static_assert(std::is_trivially_copyable<SleepSnapshot>::value, "RTC snapshot must be copyable");
 static_assert(RTC_CLK_CAL_FRACT == 19, "Check slow clock period units");
-constexpr uint32_t sleepFormat = 0x424d0001;
+constexpr uint32_t sleepFormat = 0x424d0002;
 RTC_DATA_ATTR uint8_t rtcImage[sizeof(SleepSnapshot)];
 RTC_DATA_ATTR uint32_t rtcChecksum;
 
@@ -269,34 +257,27 @@ bool resumeMonitor() {
     return true;
 }
 
-/// Samples battery voltage, Hall current, and Hall supply using the ADS1115.
-/// @return Readings in engineering units. Current requires a valid Hall supply,
-/// and power requires both valid voltage and current.
+float readBatteryVoltage() {
+    int16_t code;
+    if (!busReady || !battmon::readChannel(batteryChannel, code) ||
+        code == INT16_MIN || code == INT16_MAX) return NAN;
+    return max(0, static_cast<int>(code)) * battmon::voltsPerCount * battmon::batteryDividerRatio;
+}
+
+float readHallCounts() {
+    int16_t hallCode, supplyCode;
+    if (!busReady || !battmon::readChannel(hallChannel, hallCode) ||
+        !battmon::readChannel(supplyChannel, supplyCode)) return NAN;
+    const float supply = supplyCode * battmon::voltsPerCount / battmon::sensorSupplyDivider;
+    return validHallSample(supply, hallCode * battmon::voltsPerCount) ? hallCode : NAN;
+}
+
+/// Independent channel failures propagate as NaN to the affected readings.
 Measurements sampleMeasurements() {
-    Measurements values;  // Readings stay NaN until each measurement succeeds.
-    if (!busReady) {
-        return values;
-    }
-
-    int16_t batteryCode;  // Raw A1 count from the battery divider.
-    if (battmon::readChannel(batteryChannel, batteryCode)) {
-        values.voltage = max(0, static_cast<int>(batteryCode)) *
-                         battmon::voltsPerCount * battmon::batteryDividerRatio;
-    }
-
-    int16_t hallCode;  // Raw A0 count from the Hall output divider.
-    int16_t supplyCode;  // Raw A2 count from the sensor supply divider.
-    if (battmon::readChannel(hallChannel, hallCode) &&
-        battmon::readChannel(supplyChannel, supplyCode)) {
-        // Sensor supply in volts before the A2 divider.
-        const float supply = supplyCode * battmon::voltsPerCount / battmon::sensorSupplyDivider;
-        const float hallVoltage = hallCode * battmon::voltsPerCount;  // Volts at the ADC input.
-        if (supply >= 4.75f && supply <= 5.25f && hallVoltage >= 1.0f && hallVoltage <= 2.0f) {
-            values.current = (currentCalibration.zeroCounts - hallCode) /
-                             currentCalibration.countsPerAmp;
-            values.power = values.voltage * values.current;
-        }
-    }
+    Measurements values;
+    values.voltage = readBatteryVoltage();
+    values.current = currentCalibration.amperes(readHallCounts());
+    values.power = values.voltage * values.current;
     return values;
 }
 
@@ -374,60 +355,116 @@ void printRuntime(Print& output) {
     }
 }
 
-/// Consumes available USB serial input and retains any incomplete setup command.
-/// @details A single `c` at the start of a line prints calibration. A newline
-/// terminates `set <profile> <capacity Ah> <charge %>` and commits a valid setting.
-/// @return True if a new estimate was saved and needs a fresh measurement baseline.
-bool handleSerial() {
-    /// Holds setup command bytes across loop calls until a line ending arrives.
-    static char input[80];
-    /// Number of command bytes stored, excluding the terminating NUL.
-    static size_t length = 0;
-    /// Marks an overlong command for rejection at the next line ending.
-    static bool overflow = false;
-    bool changed = false;  // Any command in this batch set a new charge baseline.
-    while (Serial.available()) {
-        const char byte = Serial.read();  // Next USB command character.
-        if (byte == 'c' && length == 0 && !overflow) {
-            printCalibration();
-        } else if (byte == '\r' || byte == '\n') {
-            if (length > 0 || overflow) {
-                input[length] = '\0';
-                char profile[8],        // Battery chemistry token for the set command.
-                     capacityText[24],  // Rated amp-hours before numeric validation.
-                     percentText[24],   // Known starting percentage as entered.
-                     extra;             // A fourth token makes the command invalid.
-                bool saved = false;  // Success flag for this command only.
-                if (!overflow && strncmp(input, "set ", 4) == 0 &&
-                    sscanf(input + 4, "%7s %23s %23s %c", profile, capacityText, percentText, &extra) == 3) {
-                    char* capacityEnd;  // First unparsed character of the Ah field.
-                    char* percentEnd;  // First unparsed character of the % field.
-                    // Rated bank capacity parsed in Ah.
-                    const float capacity = strtof(capacityText, &capacityEnd);
-                    // Known starting state of charge in percent.
-                    const float percent = strtof(percentText, &percentEnd);
-                    if (capacityEnd != capacityText && *capacityEnd == '\0' &&
-                        percentEnd != percentText && *percentEnd == '\0' &&
-                        estimate.initialize(profile, capacity, percent, monitorTimeUs())) {
-                        Serial.println("Battery estimate saved");
-                        printEstimate(Serial);
-                        saved = true;
-                        changed = true;
-                    }
-                }
-                if (!saved) {
-                    Serial.println("Use: set <flooded|agm|lifepo4> <capacity Ah> <charge %>");
-                }
+/// Print signed error for the divider without changing its fixed 16:1 ratio.
+void verifyVoltage(float referenceVolts) {
+    if (!(referenceVolts >= 0 && referenceVolts <= 18)) {
+        Serial.println("Use verify <meter volts> from 0 to 18.");
+        return;
+    }
+    const float measured = readBatteryVoltage();
+    if (!isfinite(measured)) {
+        Serial.println("A1 reading unavailable.");
+        return;
+    }
+    Serial.printf("Battery %.3f V, meter %.3f V, difference %+.3f V\n",
+                  measured, referenceVolts, measured - referenceVolts);
+}
+
+/// Called only after a complete line. A successful change requires an immediate poll.
+bool runSerialCommand(const char* input) {
+    if (strcmp(input, "zero confirm") == 0) {
+        if (calibration.captureZero(readHallCounts, monitorTimeUs())) {
+            Serial.printf("Zero %.3f counts staged. Next: gain <signed reference A>\n",
+                          calibration.preview().zeroCounts);
+        } else {
+            Serial.println("Zero rejected. Check A0, supply and stability at zero current.");
+        }
+    } else if (strcmp(input, "gain") == 0 || strncmp(input, "gain ", 5) == 0) {
+        const float amps = input[4] ? calibrationReference(input + 5) : NAN;
+        if (!calibration.active()) {
+            Serial.println("First confirm zero current and enter zero confirm.");
+        } else if (!calibration.captureGain(amps, readHallCounts, monitorTimeUs())) {
+            Serial.println("Gain rejected. Check steady input, supply and reference (+charge, -load, 1 to 100 A).");
+        } else {
+            const CurrentCalibration& trial = calibration.preview();
+            Serial.printf("Proposed zero %.3f counts, gain %.5f counts/A. Enter apply or abort.\n",
+                          trial.zeroCounts, trial.countsPerAmp);
+        }
+    } else if (strcmp(input, "abort") == 0) {
+        calibration.abort();
+        Serial.println("Calibration discarded.");
+    } else if (strcmp(input, "apply") == 0) {
+        if (!calibration.ready()) {
+            Serial.println("Capture zero and gain before applying calibration.");
+            return false;
+        }
+        Preferences store;
+        if (!store.begin("battmon", false) ||
+            !calibration.apply(store, currentCalibration, monitorTimeUs())) {
+            Serial.println("Calibration save failed. Active calibration unchanged.");
+            return false;
+        }
+        store.end();
+        calibrationSource = "saved to NVS";
+        // Never integrate an interval whose endpoints use different gains.
+        charge.previousSampleUs = -1;
+        charge.previousCurrent = NAN;
+        charge.gap = true;
+        estimate.calibrationChanged(monitorTimeUs());
+        printCalibration();
+        return true;
+    } else if (strncmp(input, "verify ", 7) == 0) {
+        verifyVoltage(calibrationReference(input + 7));
+    } else if (strncmp(input, "set ", 4) == 0) {
+        char profile[8], capacityText[24], percentText[24], extra;
+        if (sscanf(input + 4, "%7s %23s %23s %c", profile, capacityText, percentText, &extra) == 3) {
+            char* capacityEnd;
+            char* percentEnd;
+            const float capacity = strtof(capacityText, &capacityEnd);
+            const float percent = strtof(percentText, &percentEnd);
+            if (capacityEnd != capacityText && *capacityEnd == '\0' &&
+                percentEnd != percentText && *percentEnd == '\0' &&
+                estimate.initialize(profile, capacity, percent, monitorTimeUs())) {
+                Serial.println("Battery estimate saved");
+                printEstimate(Serial);
+                return true;
             }
+        }
+        Serial.println("Use: set <flooded|agm|lifepo4> <capacity Ah> <charge %>");
+    } else if (strcmp(input, "c") != 0) {
+        Serial.println("Confirm zero current independently before using zero confirm.");
+        Serial.println("Commands: c, zero confirm, gain <signed A>, apply, abort, verify <meter V>, set <profile> <Ah> <%>");
+    }
+    return false;
+}
+
+/// Preserve the immediate single-character diagnostic. Require a full line for changes.
+bool handleSerial() {
+    static char input[80];
+    static size_t length = 0;
+    static bool overflow = false;
+    if (calibration.expire(monitorTimeUs())) {
+        usbAwakeUntilUs = monitorTimeUs() + 5000000;
+        Serial.println("Calibration expired. No changes saved.");
+    }
+    while (Serial.available()) {
+        usbAwakeUntilUs = monitorTimeUs() + 5000000;
+        const char byte = Serial.read();
+        if (byte == '\r' || byte == '\n') {
+            const bool reject = overflow;
+            input[length] = '\0';
             length = 0;
             overflow = false;
-        } else if (length < sizeof(input) - 1) {
-            input[length++] = byte;
-        } else {
+            if (reject) Serial.println("Invalid or overlong command.");
+            else if (*input && runSerialCommand(input)) return true;
+        } else if (!byte || length >= sizeof(input) - 1) {
             overflow = true;
+        } else {
+            if (!length && !overflow && byte == 'c') printCalibration();
+            input[length++] = byte;
         }
     }
-    return changed;
+    return false;
 }
 
 /// @param current Signed battery current in amperes.
@@ -628,11 +665,51 @@ void drawPage() {
     }
 }
 
-/// Renders the active page, with the pairing prompt taking precedence while open.
+void drawRecovery() {
+    char timer[24];
+    snprintf(timer, sizeof(timer), "%u s", recovery.seconds(millis()));
+    switch (recovery.stage) {
+        case Stage::Holding:
+            drawCentered("Clear pairings?", 20, 2, ST77XX_YELLOW);
+            drawCentered("Hold D0 + D1", 55, 3);
+            drawCentered(timer, 89, 3);
+            drawCentered("Release to cancel", 121, 2);
+            break;
+        case Stage::Release:
+        case Stage::Confirm:
+            drawCentered("Remove all phones?", 15, 2, ST77XX_YELLOW);
+            drawCentered("Battery data stays", 43, 2);
+            if (recovery.stage == Stage::Release) {
+                drawCentered("Release D0 + D1", 78, 2);
+            } else {
+                drawCentered("D2 Remove all", 71, 2, ST77XX_RED);
+                drawCentered("D0 Cancel", 94, 2);
+            }
+            drawCentered(timer, 120, 2);
+            break;
+        case Stage::Working:
+            drawCentered("Removing phones", 60, 2, ST77XX_YELLOW);
+            break;
+        case Stage::Cleared:
+            drawCentered("Pairings cleared", 38, 2, ST77XX_GREEN);
+            drawCentered("D0 Home", 83, 2);
+            break;
+        case Stage::Failed:
+            drawCentered("Clear incomplete", 38, 2, ST77XX_RED);
+            drawCentered("Try again", 83, 2);
+            break;
+        case Stage::Normal:
+            break;
+    }
+}
+
+/// Renders the active page, with local recovery ahead of pairing prompts.
 void drawScreen() {
     screen.fillScreen(ST77XX_BLACK);
     const uint32_t pairingSeconds = battmonBle::pairingSeconds();  // Zero selects the regular page.
-    if (pairingSeconds > 0) {
+    if (recovery.stage != Stage::Normal) {
+        drawRecovery();
+    } else if (pairingSeconds > 0) {
         const char* name = battmonBle::displayName();
         drawCentered(*name ? name : "Pair with phone", 12, 2, ST77XX_CYAN);
         drawCentered(battmonBle::identifier(), 39, 3);
@@ -673,9 +750,32 @@ void updateDisplay(uint32_t now, bool redraw) {
     const bool homePressed = homeButton.pressedNow(now);  // New D0 press to select Home.
     const bool nextPressed = nextButton.pressedNow(now);  // New D1 press to advance one page.
     const bool pairPressed = pairButton.pressedNow(now);  // New D2 press to time a pairing hold.
+    if (displayAwake) {
+        const Stage before = recovery.stage;
+        if (recovery.update(now, homeButton.pressed, nextButton.pressed, pairButton.pressed)) {
+            if (!battmonBle::clearPairings()) recovery.finish(false, now);
+        }
+        if (recovery.stage == Stage::Working) {
+            const auto status = battmonBle::clearStatus();
+            if (status != battmonBle::ClearStatus::Clearing) {
+                recovery.finish(status == battmonBle::ClearStatus::Cleared, now);
+            }
+        }
+        if (before != Stage::Normal || recovery.stage != Stage::Normal) {
+            if (before == Stage::Normal) battmonBle::stopPairing();
+            pairHoldPending = false;
+            lastActivityMs = now;
+            static unsigned previousSeconds = 0;
+            const unsigned seconds = recovery.seconds(now);
+            if (before != recovery.stage || previousSeconds != seconds) drawScreen();
+            previousSeconds = seconds;
+            return;
+        }
+    }
     if (homePressed || nextPressed || pairPressed) {
         lastActivityMs = now;
         if (!displayAwake) {
+            recovery.consumeWake();
             wakeDisplay();
             drawScreen();
             digitalWrite(TFT_BACKLITE, HIGH);
@@ -744,11 +844,12 @@ bool armButtons() {
 
 void sleepBetweenPolls() {
     static int64_t retryAtUs = 0;
-    if (displayAwake || !buttonsIdle()) return;
+    if (displayAwake || calibration.active() || !buttonsIdle()) return;
     const int64_t now = monitorTimeUs();
     // Avoid dismantling Bluetooth for a fraction of a second.
     constexpr int64_t minimumSleepUs = 1000000;
-    if (now < retryAtUs || polls.remainingUs(now) < minimumSleepUs || !battmonBle::canSleep()) return;
+    if (now < usbAwakeUntilUs || now < retryAtUs ||
+        polls.remainingUs(now) < minimumSleepUs || !battmonBle::canSleep()) return;
     retryAtUs = now + 5000000;
     SleepSnapshot saved{};
     saved.clock.periodQ19 = esp_clk_slowclk_cal_get();
@@ -801,6 +902,7 @@ void setup() {
     pinMode(nextButton.pin, INPUT_PULLDOWN);
     pinMode(pairButton.pin, INPUT_PULLDOWN);
     if (deepWake) {
+        recovery.consumeWake();
         homeButton.consumeWake();
         nextButton.consumeWake();
         pairButton.consumeWake();
@@ -844,9 +946,8 @@ void setup() {
 /// Services BLE, serial commands, measurement scheduling, and display input.
 void loop() {
     battmonBle::update();
-    const bool serialChanged = handleSerial();  // A USB command saved a new estimate.
-    // A successful BLE or USB change requests an immediate sample.
-    const bool settingsChanged = battmonBle::processRequests(estimate, measureRestedPercent) || serialChanged;
+    // Take a fresh baseline after each settings or calibration change.
+    const bool settingsChanged = handleSerial() || battmonBle::processRequests(estimate, measureRestedPercent);
 
     const int64_t now = monitorTimeUs();
     const bool sampleDue = polls.due(now);

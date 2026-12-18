@@ -72,17 +72,8 @@ internal class BattMonBluetooth(private val context: Context) :
         /** Per-bonded-phone pending warnings and acknowledgments. */
         val ALERTS = UUID.fromString("6fc1c0a3-38de-4be4-bc17-c459c77d9960")
         val NAME = UUID.fromString("6fc1c0a4-38de-4be4-bc17-c459c77d9960")
+        val PHONES = UUID.fromString("6fc1c0a5-38de-4be4-bc17-c459c77d9960")
         const val NOTIFICATION_REQUEST = 502
-
-        /** Check the length of [bytes] against the protocol version in the first byte. */
-        fun validSettingsPacket(bytes: ByteArray) = when (bytes.firstOrNull()?.toInt()) {
-            1 -> bytes.size == 10
-            2 -> bytes.size == 18
-            3 -> bytes.size == 26
-            4 -> bytes.size == 30
-            5, 6 -> bytes.size == 34
-            else -> false
-        }
 
         /** Factory name used to identify bonded monitors before the app has read them. */
         val MONITOR_NAME = Regex("BattMon-[0-9A-Fa-f]{4}")
@@ -121,6 +112,7 @@ internal class BattMonBluetooth(private val context: Context) :
     private var activeScan: ScanCallback? = null
     /** Active or connecting GATT client, null between connection attempts. */
     private var connection: BluetoothGatt? = null
+    private var negotiatedMtu: Int? = null
     /** True only for the first attempt with an existing bond, until service discovery finishes. */
     private var mayRetryConnection = false
     /** Scheduled reconnect task, null unless waiting for the one-second retry delay. */
@@ -153,6 +145,9 @@ internal class BattMonBluetooth(private val context: Context) :
     private var nameDue = false
     private var nameReadable = false
     private var renameTarget: String? = null
+    private var phoneList: PairedPhones? = null
+    private var managingPhones = false
+    private var removalTarget: String? = null
     private var alerts: BluetoothGattCharacteristic? = null
     private var syncAction = SyncAction.IDLE
     private var alertsDue = false
@@ -170,6 +165,12 @@ internal class BattMonBluetooth(private val context: Context) :
         // Detached reply for the expired request, if still pending.
         if (renameTarget != null) {
             fail("Monitor name update timed out. Reconnect to check the saved name.")
+            return@Runnable
+        }
+        if (managingPhones) {
+            finishSettings(SettingsState.TIMED_OUT)?.error(
+                "settings_timeout", "Phone list timed out. Reconnect to check which phones are paired.", null
+            )
             return@Runnable
         }
         val reply = finishSettings(SettingsState.TIMED_OUT)
@@ -265,10 +266,28 @@ internal class BattMonBluetooth(private val context: Context) :
                     return@setMethodCallHandler
                 }
                 "readSettings" -> return@setMethodCallHandler requestSettings(result, null)
+                "listPhones", "removePhone" -> {
+                    val address = call.argument<String>("address")
+                    if (address == null || address != connection?.device?.address) {
+                        result.error("disconnected", "Reconnect to the selected BattMon first.", null)
+                    } else if (call.method == "listPhones") {
+                        requestSettings(result, null, phones = true)
+                    } else {
+                        val code = call.argument<String>("id").orEmpty()
+                        val revision = call.argument<Number>("revision")?.toLong()
+                        val bytes = revision?.let { phoneList?.removal(code, it) }
+                        if (bytes == null) {
+                            result.error("phones_stale", "Refresh the list and check the phone code again.", null)
+                        } else {
+                            requestSettings(result, bytes, phones = true, remove = code)
+                        }
+                    }
+                    return@setMethodCallHandler
+                }
                 "writeSettings" -> {
                     // Binary settings supplied as a Dart Uint8List, null for a different argument type.
                     val bytes = call.arguments as? ByteArray
-                    if (bytes == null || !validSettingsPacket(bytes)) {
+                    if (bytes == null || !BatterySettingsPacket.valid(bytes)) {
                         result.error(
                             "invalid_settings",
                             "Invalid settings packet length or version.", null
@@ -658,6 +677,7 @@ internal class BattMonBluetooth(private val context: Context) :
         waitingForBond = false
         report = null
         lastReport = null
+        phoneList = null
         alerts = null
         nameCharacteristic = null
         nameDue = false
@@ -675,6 +695,7 @@ internal class BattMonBluetooth(private val context: Context) :
         // Save the old client for cleanup after invalidating its queued callbacks.
         val gatt = connection
         connection = null
+        negotiatedMtu = null
         finishSettings(SettingsState.NOT_READY)?.error(
             "disconnected", "BattMon disconnected. Reconnect and check the saved settings.", null
         )
@@ -707,9 +728,10 @@ internal class BattMonBluetooth(private val context: Context) :
             }
         }
 
-        // Versions 5 and 6 need 34 payload bytes in a single acknowledged write.
+        // The Feather accepts only a single acknowledged write for a settings change.
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             withConnection(gatt) {
+                if (status == BluetoothGatt.GATT_SUCCESS) negotiatedMtu = mtu
                 if (report == null && !gatt.discoverServices()) fail("Could not discover the BattMon service.")
             }
         }
@@ -780,13 +802,23 @@ internal class BattMonBluetooth(private val context: Context) :
                     return@withConnection
                 }
                 val naming = renameTarget != null
-                if (characteristic.uuid != (if (naming) NAME else SETTINGS) ||
+                val expected = if (managingPhones) PHONES else if (naming) NAME else SETTINGS
+                if (characteristic.uuid != expected ||
                     settingsState != SettingsState.WRITING) {
                     return@withConnection
                 }
                 if (result != BluetoothGatt.GATT_SUCCESS) {
                     val reply = finishSettings() ?: return@withConnection
                     when {
+                        expected == PHONES -> {
+                            phoneList = null
+                            val message = when (result) {
+                                0x9f -> "The paired phones changed. Refresh before removing a phone."
+                                0x84 -> "BattMon is busy. Wait for pairing or removal to finish, then refresh."
+                                else -> "Could not verify removal. Refresh the phone list (code $result)."
+                            }
+                            reply.error(if (result == 0x9f) "phones_stale" else "phones_write", message, null)
+                        }
                         !naming && result == 0x9d -> reply.error(
                             "initialization_rejected",
                             "Could not use rested voltage. Check that current is idle and the " +
@@ -957,7 +989,10 @@ internal class BattMonBluetooth(private val context: Context) :
      * @param bytes versioned settings packet to write, null for a read
      * @param rename expected name for a write to the optional shared name characteristic
      */
-    private fun requestSettings(reply: MethodChannel.Result, bytes: ByteArray?, rename: String? = null) {
+    private fun requestSettings(
+        reply: MethodChannel.Result, bytes: ByteArray?, rename: String? = null,
+        phones: Boolean = false, remove: String? = null
+    ) {
         // Client that must finish both operations of a write and its readback.
         val gatt = connection
         if (gatt == null || settingsState == SettingsState.NOT_READY) {
@@ -969,8 +1004,15 @@ internal class BattMonBluetooth(private val context: Context) :
         if (settingsState != SettingsState.READY) {
             return reply.error("settings_busy", "Another settings request is in progress.", null)
         }
+        if (bytes != null && negotiatedMtu?.let { bytes.size + 3 > it } == true) {
+            return reply.error("settings_mtu", "Bluetooth packet size is too small. Reconnect and try again.", null)
+        }
         // Optional settings endpoint, absent on firmware that only publishes reports.
-        val characteristic = if (rename != null) {
+        val characteristic = if (phones) {
+            gatt.getService(SERVICE)?.getCharacteristic(PHONES) ?: return reply.error(
+                "phones_unsupported", "Phone management is unavailable. Check the Feather firmware and reconnect.", null
+            )
+        } else if (rename != null) {
             nameCharacteristic?.takeIf { nameReadable } ?: return reply.error(
                 "name_unsupported", "Reconnect to a monitor that supports shared names.", null
             )
@@ -982,6 +1024,8 @@ internal class BattMonBluetooth(private val context: Context) :
             )
         }
         renameTarget = rename
+        managingPhones = phones
+        removalTarget = remove
         settingsReply = reply
         settingsState = if (bytes == null) SettingsState.READING else SettingsState.WRITING
         handler.postDelayed(settingsTimeout, 15000)
@@ -1016,7 +1060,9 @@ internal class BattMonBluetooth(private val context: Context) :
         }
         if (!started) {
             // A failed confirmation read may follow a successful save on the Feather.
-            val message = if (renameTarget != null) {
+            val message = if (managingPhones) {
+                "Could not verify paired phones. Refresh the list before retrying."
+            } else if (renameTarget != null) {
                 "Could not update the monitor name. Reconnect to check the saved name."
             } else when (settingsState) {
                 SettingsState.VERIFYING -> "Could not confirm the saved settings. Read them again."
@@ -1032,6 +1078,8 @@ internal class BattMonBluetooth(private val context: Context) :
         handler.removeCallbacks(settingsTimeout)
         settingsState = next
         renameTarget = null
+        managingPhones = false
+        removalTarget = null
         deferredSettings = null
         if (next != SettingsState.NOT_READY) drainSync()
         // Pending Flutter result, null if the request has already completed.
@@ -1062,7 +1110,23 @@ internal class BattMonBluetooth(private val context: Context) :
                 receiveName(gatt, reading, result)
                 return@withConnection
             }
-            if (characteristic.uuid == SETTINGS) {
+            if (characteristic.uuid == PHONES) {
+                if (!managingPhones || (settingsState != SettingsState.READING &&
+                    settingsState != SettingsState.VERIFYING)) return@withConnection
+                val target = removalTarget
+                val previous = phoneList
+                val reply = finishSettings() ?: return@withConnection
+                val list = if (result == BluetoothGatt.GATT_SUCCESS) PairedPhones.decode(reading) else null
+                if (list == null || (target != null && (previous == null || !list.confirms(previous, target)))) {
+                    phoneList = null
+                    reply.error("phones_read", "Could not verify paired phones. Refresh the list.", null)
+                } else {
+                    phoneList = list
+                    reply.success(list.result())
+                }
+                return@withConnection
+            }
+            if (characteristic.uuid == SETTINGS && !managingPhones && renameTarget == null) {
                 // Distinguish a confirmation read from opening the settings form.
                 val verifying = settingsState == SettingsState.VERIFYING
                 if (!verifying && settingsState != SettingsState.READING) return@withConnection

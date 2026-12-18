@@ -27,6 +27,10 @@ static void test_pending_configuration_survives_restart_and_failed_full_save() {
     Samples reboot;
     reboot.battery.restore();
     const auto restored = reboot.battery.settings();
+    // A legacy v6 request selects the LiFePO4 defaults on first setup.
+    request.version = 7;
+    request.chargeEfficiencyHundredths = 9800;
+    request.peukertThousandths = 1010;
     TEST_ASSERT_EQUAL_MEMORY(&request, &restored, sizeof(request));
     TEST_ASSERT_TRUE(reboot.battery.pending());
     TEST_ASSERT_FALSE(reboot.battery.hasGap());

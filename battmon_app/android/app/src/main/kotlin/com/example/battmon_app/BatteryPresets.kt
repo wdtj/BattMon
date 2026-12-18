@@ -31,7 +31,7 @@ internal class BatteryPresets(context: Context) : MethodChannel.MethodCallHandle
         when (call.method) {
             "save" -> {
                 val bytes = call.argument<ByteArray>("settings")
-                if (bytes == null || bytes.size < 10 || bytes[8].toInt() != -1 || bytes[9].toInt() != -1) {
+                if (bytes == null || !BatterySettingsPacket.preset(bytes)) {
                     return result.error("invalid_preset", "Invalid battery preset.", null)
                 }
                 edit.putString(name, Base64.encodeToString(bytes, Base64.NO_WRAP))

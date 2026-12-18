@@ -78,6 +78,25 @@ Uint8List _startPacket({
   return bytes;
 }
 
+Uint8List _factorPacket({
+  int profile = 2,
+  int charge = 8250,
+  int efficiency = 9800,
+  int peukert = 1010,
+  bool automatic = false,
+}) {
+  final data = ByteData(38);
+  data.buffer.asUint8List().setAll(
+    0,
+    _startPacket(profile: profile, charge: charge, automatic: automatic),
+  );
+  data
+    ..setUint8(0, 7)
+    ..setUint16(34, efficiency, Endian.little)
+    ..setUint16(36, peukert, Endian.little);
+  return data.buffer.asUint8List();
+}
+
 /// Use [tester] to open the form with [handler] answering native method calls.
 Future<List<bool?>> _open(
   WidgetTester tester,
@@ -120,6 +139,213 @@ Future<void> _tap(WidgetTester tester, String text) async {
 /// In each widget test, `tester` drives the form and `call` represents a method
 /// request to the mock Bluetooth bridge. Each `result` records route completion.
 void main() {
+  testWidgets('Profile defaults and capacity hints follow battery chemistry', (
+    tester,
+  ) async {
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') {
+        return _factorPacket(
+          profile: 255,
+          charge: 0xffff,
+          efficiency: 0,
+          peukert: 0,
+        );
+      }
+      expect(call.arguments, _factorPacket(charge: 7500));
+      return call.arguments;
+    });
+    expect(find.text('Charge efficiency'), findsNothing);
+    for (final profile in ['Flooded', 'AGM']) {
+      await _tap(tester, profile);
+      expect(find.textContaining('20-hour capacity'), findsOneWidget);
+      expect(tester.widget<TextField>(_field(2)).controller!.text, '95');
+      expect(tester.widget<TextField>(_field(3)).controller!.text, '1.25');
+      await tester.enterText(_field(2), '89');
+      await tester.enterText(_field(3), '1.11');
+    }
+    await _tap(tester, 'LiFePO4');
+    expect(
+      find.textContaining('rated capacity for the LiFePO4'),
+      findsOneWidget,
+    );
+    expect(tester.widget<TextField>(_field(2)).controller!.text, '98');
+    expect(tester.widget<TextField>(_field(3)).controller!.text, '1.01');
+    await tester.enterText(_field(0), '100.25');
+    await tester.pumpAndSettle();
+    await tester.enterText(_field(4), '75');
+    await _tap(tester, 'Save to BattMon');
+    expect(result, [true]);
+  });
+
+  testWidgets('V7 validates both factors and edits without resetting charge', (
+    tester,
+  ) async {
+    final writes = <Uint8List>[];
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') {
+        return _factorPacket(efficiency: 9712, peukert: 1077);
+      }
+      writes.add(call.arguments as Uint8List);
+      return _factorPacket(efficiency: 10000, peukert: 2000, charge: 8200);
+    });
+    await _tap(tester, 'AGM');
+    expect(tester.widget<TextField>(_field(2)).controller!.text, '95');
+    await _tap(tester, 'LiFePO4');
+    expect(tester.widget<TextField>(_field(2)).controller!.text, '97.12');
+    expect(tester.widget<TextField>(_field(3)).controller!.text, '1.077');
+    await _tap(tester, 'Reset factors to profile defaults');
+    expect(tester.widget<TextField>(_field(2)).controller!.text, '98');
+    expect(tester.widget<TextField>(_field(3)).controller!.text, '1.01');
+    for (final (efficiency, exponent) in [
+      ('0', '0.999'),
+      ('100.01', '2.001'),
+      ('97.123', '1.0001'),
+    ]) {
+      await tester.enterText(_field(2), efficiency);
+      await tester.enterText(_field(3), exponent);
+      await _tap(tester, 'Save to BattMon');
+      expect(find.textContaining('0.01 to 100%'), findsOneWidget);
+      expect(find.textContaining('1 to 2,'), findsOneWidget);
+      expect(writes, isEmpty);
+    }
+    await tester.enterText(_field(2), '100');
+    await tester.enterText(_field(3), '2');
+    await _tap(tester, 'Save to BattMon');
+    expect(
+      writes.single,
+      _factorPacket(charge: 0xffff, efficiency: 10000, peukert: 2000),
+    );
+    expect(result, [true]);
+  });
+
+  testWidgets('Invalid or truncated V7 factors prevent editing', (
+    tester,
+  ) async {
+    for (final packet in [
+      _factorPacket(efficiency: 0),
+      _factorPacket(efficiency: 10001),
+      _factorPacket(peukert: 999),
+      _factorPacket(peukert: 2001),
+      _factorPacket(profile: 255, charge: 0xffff),
+      _factorPacket().sublist(0, 37),
+    ]) {
+      await _open(tester, (call) async => packet);
+      expect(find.textContaining('invalid battery settings'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets(
+    'Factor edits preserve pending and voltage-based starting points',
+    (tester) async {
+      for (final charge in [0xfffe, 0x4000 + 4210]) {
+        final result = await _open(tester, (call) async {
+          final writing = call.method == 'writeSettings';
+          if (writing) {
+            expect(
+              call.arguments,
+              _factorPacket(
+                profile: 1,
+                charge: 0xffff,
+                efficiency: 9425,
+                peukert: 1250,
+                automatic: true,
+              ),
+            );
+          }
+          return _factorPacket(
+            profile: 1,
+            charge: charge,
+            efficiency: writing ? 9425 : 9500,
+            peukert: 1250,
+            automatic: true,
+          );
+        });
+        await tester.enterText(_field(2), '94.25');
+        await _tap(tester, 'Save to BattMon');
+        expect(result, [true]);
+      }
+    },
+  );
+
+  testWidgets('Confirmation checks each factor even when live charge drifts', (
+    tester,
+  ) async {
+    for (final applied in [
+      _factorPacket(efficiency: 2, peukert: 1000),
+      _factorPacket(efficiency: 1, peukert: 1001),
+    ]) {
+      final result = await _open(tester, (call) async {
+        if (call.method == 'readSettings') return _factorPacket();
+        expect(
+          call.arguments,
+          _factorPacket(charge: 0xffff, efficiency: 1, peukert: 1000),
+        );
+        return applied;
+      });
+      await tester.enterText(_field(2), '0.01');
+      await tester.enterText(_field(3), '1');
+      await _tap(tester, 'Save to BattMon');
+      expect(find.textContaining('Save unconfirmed'), findsOneWidget);
+      expect(result, isEmpty);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets(
+    'V7 presets preserve overrides and load old presets with profile defaults',
+    (tester) async {
+      final entries = <String, Uint8List>{
+        'Flooded bank': _startPacket(profile: 0, reserve: 5000, charge: 0xffff)
+          ..[0] = 5,
+      };
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('battmon/presets'),
+        (call) async {
+          if (call.method == 'list') return entries;
+          final args = call.arguments as Map;
+          entries[args['name']] = args['settings'];
+          return null;
+        },
+      );
+      await _open(tester, (call) async {
+        expect(call.method, 'readSettings');
+        return _factorPacket(efficiency: 9712, peukert: 1077);
+      });
+      await _tap(tester, 'Save as preset');
+      await tester.enterText(find.byType(TextFormField), 'Custom');
+      await _tap(tester, 'Save preset');
+      expect(
+        entries['Custom'],
+        _factorPacket(charge: 0xffff, efficiency: 9712, peukert: 1077),
+      );
+      await _tap(tester, 'Load preset');
+      await _tap(tester, 'Flooded bank');
+      expect(tester.widget<TextField>(_field(2)).controller!.text, '95');
+      expect(tester.widget<TextField>(_field(3)).controller!.text, '1.25');
+      await _tap(tester, 'Save as preset');
+      await tester.enterText(find.byType(TextFormField), 'Portable');
+      await _tap(tester, 'Save preset');
+      expect(entries['Portable'], entries['Flooded bank']);
+      await _tap(tester, 'Load preset');
+      await _tap(tester, 'Custom');
+      expect(tester.widget<TextField>(_field(2)).controller!.text, '97.12');
+      expect(tester.widget<TextField>(_field(3)).controller!.text, '1.077');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await _open(tester, (call) async {
+        expect(call.method, 'readSettings');
+        return _startPacket();
+      });
+      expect(find.text('Charge efficiency'), findsNothing);
+      await _tap(tester, 'Load preset');
+      await _tap(tester, 'Custom');
+      expect(find.textContaining('Update this monitor'), findsOneWidget);
+    },
+  );
+
   testWidgets('New LiFePO4 bank can wait with valid detection limits', (
     tester,
   ) async {

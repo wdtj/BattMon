@@ -85,6 +85,11 @@ void startPairing();
 /** @brief Close the enrollment window without disconnecting an established subscriber. */
 void stopPairing();
 
+/// Only the local button confirmation can start a clear-all operation.
+enum class ClearStatus { Idle, Clearing, Cleared, Failed };
+bool clearPairings();
+ClearStatus clearStatus();
+
 /** @return Whole seconds remaining in the enrollment window, rounded up, or zero when closed. */
 uint32_t pairingSeconds();
 

@@ -54,6 +54,45 @@ charge or changes in battery loads can extend the time. A dash means the
 charge estimate or measurements are unavailable. **Full** means estimated
 charge has reached 100%. This display does not change full-charge detection.
 
+## Manage paired phones
+
+Connect to the intended Feather, then open **Settings → Paired phones**.
+The list comes from the monitor. It includes offline phones. Each phone
+has a six-character code. To identify a phone, open the same page on it
+and compare its **This phone** code. Record the codes before a phone is
+lost. These codes identify phones and do not grant access.
+
+1. Check the monitor name and the code of the phone you want to remove.
+2. Tap the broken-link icon beside that phone. Check the code again and
+   tap **Remove** with the matching code, or tap **Cancel**.
+3. Wait for confirmation. A connected target loses its link and its
+   unacknowledged alerts are retired. If the list changed or the connection
+   failed, refresh the list before deciding whether to retry.
+
+Each paired phone can remove another phone. The app protects its own
+entry. If the monitor lacks this control, update its firmware and reconnect.
+If Android still has an older service list, forget the monitor in Bluetooth
+settings and pair again with the Feather nearby.
+
+### Clear all pairings without a phone
+
+Use this when all phones are lost or the remaining codes cannot be identified.
+This disconnects every phone and clears the Feather's stored phone bonds.
+Battery configuration, calibration, charge tracking, active battery warnings
+and the monitor name remain in place.
+
+1. If the display is dark, press and release a button to wake it.
+2. Hold **Home (D0)** and **Next (D1)** together for five seconds.
+   Release early to cancel. When prompted, release both buttons.
+3. Press **Pair (D2)** once to confirm. **Home (D0)** cancels, and the
+   prompt expires 15 seconds after the hold completes.
+4. Wait for **Pairings cleared**. If the screen says **Clear incomplete**,
+   some pairings may already be gone. Repeat the procedure to finish.
+
+To restore access, forget any old entry on the phone in Android Bluetooth
+settings, return to the Feather's normal screen, hold D2 for three seconds
+and pair again. The local operation cannot erase a phone's Android records.
+
 ## Background monitoring and missed alerts
 
 Update the app and Feather together. Pair each phone separately using the
@@ -100,18 +139,21 @@ does not change the Bluetooth address or require pairing again.
 ### Save and reuse a battery preset
 
 1. Open **Settings → Battery settings**. Edit the profile, capacity,
-   reserve, detection limits, warnings and timing.
+   reserve, charge efficiency, Peukert exponent, detection limits, warnings and timing.
 2. Tap **Save as preset**, enter a name of up to 40 characters and tap
    **Save preset**. Reusing the same name asks before replacing it.
 3. Connect to any compatible module, open **Battery settings**, then tap
    **Load preset**. Select the preset and review the form. The trash button
    deletes the local copy after confirmation.
 4. Tap **Save to BattMon** to apply the settings. A preset never includes
-   the module name, starting charge or rest confirmation. Choose a fresh
+   sensor calibration, the module name, starting charge or rest confirmation. Choose a fresh
    starting method when changing battery profile or capacity.
 
-Presets belong to this app installation. Other phones see applied settings
-but do not receive your preset library.
+Presets belong to this app installation. Other phones can read the applied
+settings from the Feather. Presets with custom factors require version 7
+firmware. Presets with profile defaults remain usable on version 5 and 6
+monitors. Loading an older preset on a version 7 monitor fills in the
+defaults for the preset's profile. Review them before saving.
 
 ### Apply settings
 
@@ -133,6 +175,31 @@ Bluetooth settings and follow the pairing steps above.
 - Tap **Save to BattMon**. The app reads the settings back from the Feather
   before confirming the save. If confirmation fails, reload the settings
   before trying again.
+
+### Charge and discharge factors
+
+Update each phone's app before updating the Feather. Version 7 battery
+settings add two editable fields under **Charge and discharge factors**.
+Earlier firmware uses fixed values and the app hides these fields.
+
+| Profile | Capacity rating | Charge efficiency | Peukert exponent |
+| --- | --- | ---: | ---: |
+| Flooded or AGM | 20-hour bank rating | 95% | 1.25 |
+| LiFePO4 | Rated bank capacity | 98% | 1.01 |
+
+Charge efficiency controls how much incoming charge adds to the estimate
+and affects time to full. Enter 0.01–100% with up to two decimal places.
+The Peukert exponent adjusts discharge above one twentieth of the bank's
+Ah capacity in amps. Enter 1–2 with up to three decimal places. At 1,
+there is no extra deduction for higher current.
+
+Choose the battery manufacturer's values when available. **Reset factors
+to profile defaults** restores both fields in the form. Select **Keep
+current** and **Save to BattMon** to change the factors without resetting
+charge. They apply from the time of the change. The app checks both
+values on readback. Sensor zero and gain belong to the individual Feather.
+Use the [USB calibration procedure](../Hardware/SENSOR_WIRING.md#feather-calibration-over-usb)
+to adjust them and compare voltage with a meter.
 
 ### Starting charge
 
@@ -196,7 +263,8 @@ Feather can pause Bluetooth and sleep until the next scheduled poll.
 It allows at least five seconds of advertising after startup and keeps
 the radio available for at least five seconds after the last disconnect.
 It stays awake if it cannot save a checkpoint or confirm the radio is idle.
-USB serial disconnects during deep sleep.
+USB serial disconnects during deep sleep. A staged USB calibration holds the
+Feather awake until confirmation, cancellation or the five-minute timeout.
 
 A timer wake takes a reading with the display dark, checks warnings,
 resumes advertising and schedules the next poll. A button wake also takes
@@ -308,6 +376,17 @@ it off before decoding direction. The charge-valid flag stays clear while
 pending. An older app cannot edit version 6 settings and may show direction
 as unavailable for voltage estimates.
 
+Version 7 keeps the charge codes and appends two unsigned 16-bit values.
+Offset 34 holds efficiency in hundredths of a percent (1–10000) and
+offset 36 holds the Peukert exponent in thousandths (1000–2000).
+An unconfigured read returns zero for both. A 38-byte write needs an
+ATT MTU of at least 41. The Feather returns version 7 on every read.
+It accepts complete 34-byte version 5 and 6 writes, retaining both
+factors for an unchanged profile and using defaults for a new profile.
+Apps limited to version 6 cannot edit the new settings. A preset with
+custom factors uses version 7 with charge 0xffff. A preset with default
+factors created on a version 7 monitor uses version 5.
+
 ### Bluetooth alert delivery
 
 The protected read/write characteristic
@@ -327,6 +406,24 @@ Zero means no event is pending. An acknowledgement writes the same format
 with zero in any ID slot the app has yet to receive. The Feather ignores
 the mask on writes and clears matching IDs only for the sending bond.
 It commits changes to flash before confirming the write.
+
+### Bluetooth phone directory
+
+The protected read/write characteristic
+`6fc1c0a5-38de-4be4-bc17-c459c77d9960` requires an authenticated,
+subscribed caller whose identity is present in the bond directory.
+The version 1 read contains version and count (one byte each), a nonzero
+little-endian 32-bit revision, the caller's zero-based index (one byte)
+and one three-byte code per identity. Display codes in wire order as six
+hexadecimal digits. The current target supports up to 15 stored bonds and
+two simultaneous connections.
+
+To remove one other phone, write version 1, the revision from the read
+and the three-byte target code, eight bytes in total. The Feather rejects
+stale revisions, ambiguous codes and self-removal. It disconnects the target,
+uses the [ESP-IDF bond removal API](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/bluetooth/esp_gap_ble.html)
+and checks the saved directory and pending alerts before replying. Android
+reads the list back to verify removal. There is no Bluetooth clear-all command.
 
 ### Two-phone bench check
 
@@ -351,3 +448,23 @@ charger within their normal operating range.
    Check that it appears when B returns to the foreground. Re-enable
    notifications and verify background delivery after the next recovery
    and recurrence.
+
+### Pairing recovery bench check
+
+Use a test Feather and phones that can be paired again. Record the monitor
+name, battery configuration, charge estimate and calibration before testing.
+
+1. Connect A and B. Verify both show the same two phone codes and identify
+   themselves correctly. Cancel removal on A and confirm B still receives reports.
+2. Remove B from A. Confirm B disconnects, A continues monitoring and B
+   cannot reconnect after the Feather restarts without pairing again.
+3. Re-pair B. Leave A offline during an alert that clears. Remove A from B.
+   After re-pairing, A should receive no old cleared warning. Verify B's
+   pending alerts are unaffected.
+4. Let the Feather sleep. Wake it with the buttons held and check that the
+   wake press cannot clear anything. Release them, try the hold again, then
+   test early release, D0 cancellation and timeout separately.
+5. Complete the local clear with D2. Confirm neither phone can return using
+   its old bond after a power cycle. Pair again and verify the original
+   calibration, name, settings and charge history, allowing for measured
+   current and the power-cycle gap.

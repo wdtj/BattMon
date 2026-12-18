@@ -32,6 +32,20 @@ typedef _ChargeLimits = ({int low, int margin});
 
 typedef _Timing = ({int maxPollSeconds, int displaySeconds});
 
+/// Settings v7 stores efficiency in hundredths of a percent and the
+/// dimensionless Peukert exponent in thousandths.
+typedef _Factors = ({int efficiency, int peukert});
+
+_Factors _profileFactors(int profile) => profile == 2
+    ? (efficiency: 9800, peukert: 1010)
+    : (efficiency: 9500, peukert: 1250);
+
+bool _validFactors(_Factors factors) =>
+    factors.efficiency >= 1 &&
+    factors.efficiency <= 10000 &&
+    factors.peukert >= 1000 &&
+    factors.peukert <= 2000;
+
 bool _validTiming(_Timing t) =>
     t.maxPollSeconds >= 30 &&
     t.maxPollSeconds <= 300 &&
@@ -64,6 +78,7 @@ class _Settings {
     this.alerts,
     this.chargeLimits,
     this.timing,
+    this.factors,
   );
 
   final int version;
@@ -89,8 +104,9 @@ class _Settings {
   final _Alerts? alerts;
   final _ChargeLimits? chargeLimits;
   final _Timing? timing;
+  final _Factors? factors;
 
-  static const _lengths = [0, 10, 18, 26, 30, 34, 34];
+  static const _lengths = [0, 10, 18, 26, 30, 34, 34, 38];
 
   /// Validate [bytes] read from the settings characteristic.
   static _Settings? decode(Uint8List? bytes, {bool preset = false}) {
@@ -145,6 +161,18 @@ class _Settings {
       );
       if (!_validTiming(timing)) return null;
     }
+    _Factors? factors;
+    if (version >= 7) {
+      factors = (
+        efficiency: data.getUint16(34, Endian.little),
+        peukert: data.getUint16(36, Endian.little),
+      );
+      if (bytes[1] == _unconfigured
+          ? factors != (efficiency: 0, peukert: 0)
+          : !_validFactors(factors)) {
+        return null;
+      }
+    }
     // Combined values to check for a valid profile or an empty configuration.
     final settings = _Settings(
       version,
@@ -156,6 +184,7 @@ class _Settings {
       alerts,
       chargeLimits,
       timing,
+      factors,
     );
     if (settings.profile == _unconfigured) {
       if (preset ||
@@ -194,6 +223,7 @@ class _Settings {
     final a = alerts;
     final c = chargeLimits;
     final t = timing;
+    final f = factors;
     final data = ByteData(_lengths[version])
       ..setUint8(0, version)
       ..setUint8(1, profile)
@@ -222,6 +252,11 @@ class _Settings {
       data
         ..setUint16(30, t.maxPollSeconds, Endian.little)
         ..setUint16(32, t.displaySeconds, Endian.little);
+    }
+    if (f != null) {
+      data
+        ..setUint16(34, f.efficiency, Endian.little)
+        ..setUint16(36, f.peukert, Endian.little);
     }
     return data.buffer.asUint8List();
   }
@@ -269,6 +304,10 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
 
   /// Charge percentage at which estimated runtime ends.
   final _reserve = TextEditingController();
+
+  final _factorSection = GlobalKey();
+  final _efficiency = TextEditingController();
+  final _peukert = TextEditingController();
 
   /// Known starting charge in percent.
   final _charge = TextEditingController();
@@ -326,6 +365,8 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
   void dispose() {
     _capacity.dispose();
     _reserve.dispose();
+    _efficiency.dispose();
+    _peukert.dispose();
     _charge.dispose();
     _voltage.dispose();
     _tail.dispose();
@@ -359,12 +400,17 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     _startError = null;
   }
 
-  /// Starting charge is several screens above the save button.
-  void _showStartSection() {
+  /// Initialization and model inputs are several screens above Save.
+  void _showSection(GlobalKey key) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final section = _startSection.currentContext;
+      final section = key.currentContext;
       if (section != null) Scrollable.ensureVisible(section);
     });
+  }
+
+  void _fillFactors(_Factors factors) {
+    _efficiency.text = _decimal(factors.efficiency / 100);
+    _peukert.text = _decimal(factors.peukert / 1000);
   }
 
   /// Never carry saved thresholds over to a different battery.
@@ -445,6 +491,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     _profile = configured ? saved.profile : null;
     _capacity.text = configured ? _decimal(saved.capacity / 1000) : '';
     _reserve.text = configured ? _decimal(saved.reserve / 100) : '';
+    if (configured && saved.factors != null) _fillFactors(saved.factors!);
     _resetStart();
     final timing = saved.timing;
     if (timing != null) {
@@ -492,6 +539,9 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           settings.alerts ?? live.alerts,
           settings.chargeLimits ?? live.chargeLimits,
           settings.timing ?? live.timing,
+          // Older presets used fixed factors for their own profile.
+          settings.factors ??
+              (live.version >= 7 ? _profileFactors(settings.profile) : null),
         ),
       );
     });
@@ -534,7 +584,8 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           applied.criteria == requested.criteria &&
           applied.alerts == requested.alerts &&
           applied.chargeLimits == requested.chargeLimits &&
-          applied.timing == requested.timing) {
+          applied.timing == requested.timing &&
+          applied.factors == requested.factors) {
         Navigator.pop(context, true);
         return;
       }
@@ -547,7 +598,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           _restConfirmed = false;
           _startError = error.message ?? 'Starting charge rejected.';
         });
-        _showStartSection();
+        _showSection(_startSection);
         return;
       }
       // A failed readback can follow a successful write. Never replay it.
@@ -610,6 +661,13 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     final capacity = _capacityMah;
     // Reserve in hundredths of a percent, strictly below full charge.
     final reserve = _parse(_reserve.text, 2, 0, 9999);
+    final factors = saved.version < 7 || profile == null
+        ? null
+        : (
+            efficiency: _parse(_efficiency.text, 2, 1, 10000) ?? 0,
+            peukert: _parse(_peukert.text, 3, 1000, 2000) ?? 0,
+          );
+    final invalidFactors = factors != null && !_validFactors(factors);
     // Older firmware treats a blank field as keep only for the same bank.
     final legacy = saved.version < 6;
     final knownCharge = _parse(_charge.text, 2, 0, 10000);
@@ -660,6 +718,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
       if ((timing != null && !_validTiming(timing)) ||
           invalidChargeLimits ||
           invalidAlerts ||
+          invalidFactors ||
           profile == null ||
           capacity == null ||
           reserve == null ||
@@ -668,17 +727,24 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           tail == null ||
           seconds == null) {
         setState(() => _showErrors = true);
-        if (!legacy &&
+        if (invalidFactors) {
+          _showSection(_factorSection);
+        } else if (!legacy &&
             ((!preset && charge == null) ||
                 (_waiting &&
                     (voltage == null || tail == null || seconds == null)))) {
-          _showStartSection();
+          _showSection(_startSection);
         }
         return;
       }
+      // A preset carries no starting charge. When the factors match the
+      // profile defaults, v5 can represent the entire preset.
+      final portablePreset =
+          preset &&
+          saved.version >= 6 &&
+          (factors == null || factors == _profileFactors(profile));
       final settings = _Settings(
-        // No initialization state belongs in presets. Keep them usable on v5.
-        preset && saved.version == 6 ? 5 : saved.version,
+        portablePreset ? 5 : saved.version,
         profile,
         capacity,
         reserve,
@@ -689,6 +755,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
         alerts,
         chargeLimits,
         timing,
+        portablePreset ? null : factors,
       );
       if (!preset) return _save(settings);
       final name = await _savePreset(context, settings, _presetName);
@@ -734,6 +801,14 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                                 : i == 2
                                 ? '20'
                                 : '50';
+                            final original = saved.factors;
+                            if (original != null) {
+                              _fillFactors(
+                                i == saved.profile
+                                    ? original
+                                    : _profileFactors(i),
+                              );
+                            }
                             _resetCriteria();
                           });
                         },
@@ -749,6 +824,12 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
             _capacity,
             'Rated capacity',
             'Ah',
+            helper: switch (profile) {
+              null => null,
+              2 =>
+                'Use the manufacturer’s rated capacity for the LiFePO4 bank.',
+              _ => 'Use the bank’s 20-hour capacity rating (C20).',
+            },
             onEdit: () {
               if (capacity != _capacityMah) _resetCriteria();
             },
@@ -765,6 +846,46 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                 ? 'Enter 0 to 99.99%, up to 2 decimal places.'
                 : null,
           ),
+          if (profile != null && factors != null) ...[
+            const SizedBox(height: 16),
+            Text(
+              'Charge and discharge factors',
+              key: _factorSection,
+              style: theme.textTheme.titleLarge,
+            ),
+            const Text(
+              'Use the profile defaults unless your battery manufacturer specifies other values.',
+            ),
+            _field(
+              _efficiency,
+              'Charge efficiency',
+              '%',
+              helper: 'Percentage of incoming amp-hours added to the estimate.',
+              error: factors.efficiency == 0
+                  ? 'Enter 0.01 to 100%, up to 2 decimal places.'
+                  : null,
+            ),
+            _field(
+              _peukert,
+              'Peukert exponent',
+              '',
+              helper: 'A higher exponent reduces estimated runtime under heavy loads.',
+              error: factors.peukert == 0
+                  ? 'Enter 1 to 2, up to 3 decimal places.'
+                  : null,
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: _saving
+                    ? null
+                    : () => setState(
+                        () => _fillFactors(_profileFactors(profile)),
+                      ),
+                child: const Text('Reset factors to profile defaults'),
+              ),
+            ),
+          ],
           if (!legacy && profile != null && capacity != null)
             _startChoices(saved, profile, theme),
           if (legacy ||
@@ -1076,7 +1197,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           labelText: label,
           labelStyle: const TextStyle(fontSize: 20),
           floatingLabelBehavior: FloatingLabelBehavior.always,
-          suffixText: unit,
+          suffixText: unit.isEmpty ? null : unit,
           helperText: helper,
           helperStyle: const TextStyle(fontSize: 16),
           helperMaxLines: 5,
