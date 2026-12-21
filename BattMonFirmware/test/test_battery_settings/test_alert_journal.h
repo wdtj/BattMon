@@ -95,6 +95,40 @@ void test_new_bond_gets_active_only_and_removed_bond_loses_pending() {
     TEST_ASSERT_NOT_EQUAL(0, ids[1]);
 }
 
+void test_offline_removal_recovers_after_interrupted_journal_write() {
+    AlertJournal journal;
+    TEST_ASSERT_TRUE(journal.setPeers(phones, 2));
+    TEST_ASSERT_TRUE(journal.update(1));
+    TEST_ASSERT_TRUE(journal.update(0));
+    uint32_t original[3]{};
+    TEST_ASSERT_TRUE(journal.pending(phones[0].bytes, original));
+    TEST_ASSERT_NOT_EQUAL(0, original[0]);
+
+    // The controller deleted the first bond, but the journal write failed.
+    // Simulate power loss before the removal handler can retry.
+    fixture::failWrites = true;
+    TEST_ASSERT_FALSE(journal.setPeers(phones + 1, 1));
+    fixture::failWrites = false;
+
+    // Startup reconciles the saved journal with the controller's remaining bond.
+    AlertJournal restarted;
+    TEST_ASSERT_TRUE(restarted.setPeers(phones + 1, 1));
+    TEST_ASSERT_FALSE(restarted.acknowledge(phones[0].bytes, original));
+
+    // Verify the cleanup survived another restart before the same phone re-pairs.
+    AlertJournal restored;
+    TEST_ASSERT_TRUE(restored.restore());
+    TEST_ASSERT_EQUAL_UINT8(0, restored.activeMask());
+    uint32_t ids[3]{};
+    TEST_ASSERT_FALSE(restored.pending(phones[0].bytes, ids));
+    TEST_ASSERT_TRUE(restored.setPeers(phones, 2));
+    TEST_ASSERT_TRUE(restored.pending(phones[0].bytes, ids));
+    const uint32_t empty[3]{};
+    TEST_ASSERT_EQUAL_MEMORY(empty, ids, sizeof(ids));
+    TEST_ASSERT_TRUE(restored.pending(phones[1].bytes, ids));
+    TEST_ASSERT_EQUAL_MEMORY(original, ids, sizeof(ids));
+}
+
 void test_alert_journal_retries_failed_events_and_acks() {
     AlertJournal journal;
     TEST_ASSERT_TRUE(journal.setPeers(phones, 1));
@@ -128,6 +162,7 @@ void runAlertJournalTests() {
     RUN_TEST(test_alerts_persist_independently_per_phone_and_type);
     RUN_TEST(test_recurrence_coalesces_and_stale_ack_cannot_clear_it);
     RUN_TEST(test_new_bond_gets_active_only_and_removed_bond_loses_pending);
+    RUN_TEST(test_offline_removal_recovers_after_interrupted_journal_write);
     RUN_TEST(test_alert_journal_retries_failed_events_and_acks);
 }
 }  // namespace

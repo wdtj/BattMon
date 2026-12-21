@@ -4,7 +4,7 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The current build passed 63 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. Physical sensor accuracy, power consumption and button wake remain unverified.
+The current build passed 64 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. Physical sensor accuracy, power consumption and button wake remain unverified.
 
 ## Calibration and battery settings follow-up
 
@@ -158,6 +158,12 @@ reported the same two codes as before. Both matched USB at 14.62 V,
 10 Ah LiFePO₄ profile, 20% reserve, 20% low-charge threshold, 5 percentage
 point recovery margin, 30-second polling and 60-second display timeout.
 Uptime advanced continuously through the test.
+
+The [alert journal tests](BattMonFirmware/test/test_battery_settings/test_alert_journal.h)
+simulate a restart after the controller removes an offline phone but the
+journal write fails. On startup, the firmware reconciles pending alerts
+with the remaining bonds. After another restart and re-pairing, the removed
+phone had no old alerts and the other phone retained its original alert ID.
 
 Offline removal, rejection after a restart, pending alert cleanup and
 the local clear-all procedure still need hardware verification.
