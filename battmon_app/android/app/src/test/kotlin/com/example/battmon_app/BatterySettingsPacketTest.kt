@@ -1,5 +1,18 @@
 package com.example.battmon_app
 
+/** Model a launch just after advertising stops, with a one-second gap between attempts. */
+private fun checkSleepRetries(status: Int, timeoutSeconds: Int, expectedStart: Int) {
+    val wakeSeconds = 25
+    var attempt = ConnectionAttempt()
+    var start = 0
+    while (start + timeoutSeconds < wakeSeconds) {
+        attempt = checkNotNull(attempt.afterLinkFailure(status))
+        check(!attempt.initial)
+        start += timeoutSeconds + 1
+    }
+    check(start == expectedStart && start <= wakeSeconds)
+}
+
 fun main() {
     check(!BatterySettingsPacket.valid(byteArrayOf()))
     val lengths = listOf(10, 18, 26, 30, 34, 34, 38, 42)
@@ -39,6 +52,26 @@ fun main() {
     val recovered = checkNotNull(refreshed.afterGattError())
     check(recovered == retried.afterRefresh())
     check(recovered.afterGattError() == null && recovered.afterRefresh() == null)
+    checkSleepRetries(133, timeoutSeconds = 5, expectedStart = 24) // Galaxy S9+
+    checkSleepRetries(147, timeoutSeconds = 10, expectedStart = 22) // Galaxy S25 Ultra
+    for (status in listOf(0, 8, 19, 22, 62, 132, 134, 146, 148, 257)) {
+        check(initial.afterLinkFailure(status) == null)
+    }
+    // Both timeout codes share one limit. Setup recovery can happen in either order.
+    var waiting = initial
+    var afterSetup = recovered
+    repeat(10) { index ->
+        val status = if (index % 2 == 0) 133 else 147
+        waiting = checkNotNull(waiting.afterLinkFailure(status))
+        afterSetup = checkNotNull(afterSetup.afterLinkFailure(status))
+        check(!waiting.initial && !afterSetup.initial)
+        check(waiting.afterRefresh()?.afterGattError() == afterSetup)
+        check(afterSetup.afterRefresh() == null && afterSetup.afterGattError() == null)
+    }
+    for (status in listOf(133, 147)) {
+        check(waiting.afterLinkFailure(status) == null)
+        check(afterSetup.afterLinkFailure(status) == null)
+    }
     check(!beforeNames.missingFromCache(null))
     check(!beforeNames.missingFromCache(ByteArray(30).apply { this[0] = 4 }))
     check(!beforeNames.missingFromCache(ByteArray(34).apply { this[0] = 7 }))

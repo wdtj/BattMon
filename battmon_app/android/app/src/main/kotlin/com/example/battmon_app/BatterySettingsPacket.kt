@@ -18,10 +18,26 @@ internal object BatterySettingsPacket {
         valid(bytes) && bytes[0].toInt() < 8 && bytes[8].toInt() == -1 && bytes[9].toInt() == -1
 }
 
-/** An Android connection error can occur before or after a cache refresh.
- * Allow each recovery only once per user connection, in either order. */
-internal data class ConnectionAttempt(private val retried: Boolean = false, private val refreshed: Boolean = false) {
-    val initial get() = !retried && !refreshed
+/** A bonded monitor may be asleep through several direct connection attempts.
+ * Cache refresh and recovery after a link is established remain one-shot. */
+internal data class ConnectionAttempt(
+    private val linkRetries: Int = 0,
+    private val retried: Boolean = false,
+    private val refreshed: Boolean = false
+) {
+    companion object {
+        const val GATT_ERROR = 133
+        private const val GATT_CONNECTION_TIMEOUT = 147
+    }
+
+    val initial get() = linkRetries == 0 && !retried && !refreshed
+
+    fun afterLinkFailure(status: Int): ConnectionAttempt? {
+        if (status != GATT_ERROR && status != GATT_CONNECTION_TIMEOUT) return null
+        // Also bound rapid failures when Android returns before its usual 5–10 s timeout.
+        return if (linkRetries < 10) copy(linkRetries = linkRetries + 1) else null
+    }
+
     fun afterGattError() = if (retried) null else copy(retried = true)
     fun afterRefresh() = if (refreshed) null else copy(refreshed = true)
 }

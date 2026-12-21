@@ -236,6 +236,33 @@ constexpr uint32_t sleepFormat = 0x424d0002;
 RTC_DATA_ATTR uint8_t rtcImage[sizeof(SleepSnapshot)];
 RTC_DATA_ATTR uint32_t rtcChecksum;
 
+// USB may enumerate after the first sample. Report the wake once the host
+// opens the port, without holding the monitor awake to wait for it.
+const char* pendingWakeSource = nullptr;
+int64_t wakeElapsedUs = -1;
+
+const char* wakeSource(esp_sleep_wakeup_cause_t cause) {
+    if (cause == ESP_SLEEP_WAKEUP_TIMER) return "timer";
+    if (cause == ESP_SLEEP_WAKEUP_EXT0) return "D0";
+    switch (esp_sleep_get_ext1_wakeup_status()) {
+        case 1ULL << 1: return "D1";
+        case 1ULL << 2: return "D2";
+        case (1ULL << 1) | (1ULL << 2): return "D1+D2";
+        default: return "EXT1";
+    }
+}
+
+void reportWake() {
+    if (!pendingWakeSource || !Serial) return;
+    if (wakeElapsedUs >= 0) {
+        Serial.printf("Wake: %s, RTC state restored %lld ms after sleep entry\n",
+                      pendingWakeSource, static_cast<long long>(wakeElapsedUs / 1000));
+    } else {
+        Serial.printf("Wake: %s, RTC restore failed, using flash\n", pendingWakeSource);
+    }
+    pendingWakeSource = nullptr;
+}
+
 // Flash restoration always runs first. Only an intentional wake with a
 // matching checkpoint can bridge an interval without introducing a gap.
 bool resumeMonitor() {
@@ -251,6 +278,7 @@ bool resumeMonitor() {
         saved.calibration.zeroCounts != currentCalibration.zeroCounts ||
         saved.calibration.countsPerAmp != currentCalibration.countsPerAmp ||
         !estimate.resumeSleep(saved.battery, now)) return false;
+    wakeElapsedUs = now - saved.clock.entryUs;
     bootOffsetUs = now - uptime;
     polls = saved.schedule;
     charge = saved.counter;
@@ -839,8 +867,13 @@ bool buttonsIdle() {
 // D0 is active low. D1 and D2 share the active-high EXT1 wake source.
 // EXT0 keeps the RTC peripheral domain powered, including all three pulls.
 bool armButtons() {
-    return rtc_gpio_pullup_en(GPIO_NUM_0) == ESP_OK &&
+    // RTC pulls on the S3 are independent of pinMode(). Disable each
+    // opposing pull so the idle level cannot look like a button press.
+    return rtc_gpio_pulldown_dis(GPIO_NUM_0) == ESP_OK &&
+           rtc_gpio_pullup_en(GPIO_NUM_0) == ESP_OK &&
+           rtc_gpio_pullup_dis(GPIO_NUM_1) == ESP_OK &&
            rtc_gpio_pulldown_en(GPIO_NUM_1) == ESP_OK &&
+           rtc_gpio_pullup_dis(GPIO_NUM_2) == ESP_OK &&
            rtc_gpio_pulldown_en(GPIO_NUM_2) == ESP_OK &&
            esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0) == ESP_OK &&
            esp_sleep_enable_ext1_wakeup((1ULL << 1) | (1ULL << 2), ESP_EXT1_WAKEUP_ANY_HIGH) == ESP_OK;
@@ -898,6 +931,7 @@ void setup() {
     const bool deepWake = esp_reset_reason() == ESP_RST_DEEPSLEEP &&
                           (cause == ESP_SLEEP_WAKEUP_TIMER || buttonWake);
     if (deepWake) {
+        pendingWakeSource = wakeSource(cause);
         rtc_gpio_deinit(GPIO_NUM_0);
         rtc_gpio_deinit(GPIO_NUM_1);
         rtc_gpio_deinit(GPIO_NUM_2);
@@ -950,6 +984,7 @@ void setup() {
 /// Services BLE, serial commands, measurement scheduling, and display input.
 void loop() {
     battmonBle::update();
+    reportWake();
     // Take a fresh baseline after each settings or calibration change.
     const bool settingsChanged = handleSerial() || battmonBle::processRequests(estimate, measureRestedPercent);
 

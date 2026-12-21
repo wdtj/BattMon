@@ -21,8 +21,11 @@ BattMon** in Settings. When no pairing exists, setup stays on the main screen.
 
 **If a paired phone cannot reconnect**, press and release any Feather
 button, then tap **Connect**. A sleeping Feather advertises briefly at
-each scheduled poll. At long poll intervals a phone can time out before
-that window opens. A paired phone can reconnect without opening pairing mode.
+each scheduled poll. Starting with BattMon 1.0.4, a paired phone retries
+short Bluetooth timeouts while **Connecting…** for up to 60 seconds in
+total. Tap **Cancel** in Settings to stop. At long poll intervals a phone
+can still time out before the next wake. Pairing mode is unnecessary for
+an existing bond.
 
 The monitor displays battery voltage, signed current and power, charge
 direction, estimated charge, and time to full or to reserve. Readings are

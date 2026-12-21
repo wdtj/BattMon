@@ -77,8 +77,6 @@ internal class BattMonBluetooth(private val context: Context) :
 
         /** Factory name used to identify bonded monitors before the app has read them. */
         val MONITOR_NAME = Regex("BattMon-[0-9A-Fa-f]{4}")
-        /** Android GATT status eligible for a single retry during bonded connection setup. */
-        const val GATT_ERROR = 133
 
         /** Standard Client Characteristic Configuration Descriptor UUID for report subscriptions. */
         val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -112,6 +110,8 @@ internal class BattMonBluetooth(private val context: Context) :
     private var activeScan: ScanCallback? = null
     /** Active or connecting GATT client, null between connection attempts. */
     private var connection: BluetoothGatt? = null
+    /** True after this GATT client has reached the monitor, even during discovery. */
+    private var linkEstablished = false
     private var negotiatedMtu: Int? = null
     /** Only an already paired peer is eligible for automatic recovery. */
     private var bondedAttempt: ConnectionAttempt? = null
@@ -185,7 +185,7 @@ internal class BattMonBluetooth(private val context: Context) :
         stopScan()
         status("idle")
     }
-    /** Allows 60 seconds per connection attempt through receipt of the initial report. */
+    /** One deadline covers all retries through receipt of the initial report. */
     private val connectionTimeout = Runnable {
         fail("Connection timed out. Wake the Feather with a button and try again. " +
             "For first-time pairing, hold D2 for three seconds after waking it.")
@@ -640,7 +640,7 @@ internal class BattMonBluetooth(private val context: Context) :
             status("connecting")
             connection = device.connectGatt(context, false, gattCallbacks, BluetoothDevice.TRANSPORT_LE)
             if (connection == null) return fail("Could not start the Bluetooth connection.")
-            handler.postDelayed(connectionTimeout, 60000)
+            if (attempt.initial) handler.postDelayed(connectionTimeout, 60000)
             startMonitoring()
         } catch (_: SecurityException) {
             // Android denied access to the device or connection.
@@ -651,10 +651,15 @@ internal class BattMonBluetooth(private val context: Context) :
         }
     }
 
-    /** Retry the initial [gatt] client once if Android returns [result] 133 for a bonded peer. */
-    private fun retryInitialConnection(gatt: BluetoothGatt, result: Int): Boolean {
-        if (report != null || result != GATT_ERROR) return false
-        val next = bondedAttempt?.afterGattError() ?: return false
+    /** Only a failed direct connection can mean the Feather is still asleep. */
+    private fun retryInitialConnection(gatt: BluetoothGatt, result: Int, disconnected: Boolean = false): Boolean {
+        if (report != null) return false
+        val attempt = bondedAttempt ?: return false
+        val next = when {
+            disconnected && !linkEstablished -> attempt.afterLinkFailure(result)
+            result == ConnectionAttempt.GATT_ERROR -> attempt.afterGattError()
+            else -> null
+        } ?: return false
         reconnect(gatt, next)
         return true
     }
@@ -662,7 +667,8 @@ internal class BattMonBluetooth(private val context: Context) :
     private fun reconnect(gatt: BluetoothGatt, next: ConnectionAttempt) {
         // Preserve the peer while discarding its failed GATT session.
         val device = gatt.device
-        closeConnection()
+        // Keep the original deadline and the monitoring service across the retry gap.
+        releaseGatt()
         // Cancellable reconnect task scheduled one second after closing the first client.
         val retry = Runnable {
             pendingRetry = null
@@ -701,15 +707,25 @@ internal class BattMonBluetooth(private val context: Context) :
         return true
     }
 
-    /** Cancels the timeout and clears local state before releasing the GATT client. */
+    /** End the entire connection request, including any delay between attempts. */
     private fun closeConnection() {
         handler.removeCallbacks(connectionTimeout)
+        MonitoringService.stop(context, this)
+        if (activity == null && !closed) {
+            closed = true
+            context.unregisterReceiver(bondReceiver)
+        }
+        releaseGatt()
+    }
+
+    private fun releaseGatt() {
         // Remove the exact retry task (`it`) so a manual disconnect cannot reopen the link.
         pendingRetry?.let { handler.removeCallbacks(it) }
         pendingRetry = null
         pendingRefresh?.let { handler.removeCallbacks(it) }
         pendingRefresh = null
         bondedAttempt = null
+        linkEstablished = false
         permissionPending = false
         pendingAddress = null
         waitingForBond = false
@@ -726,11 +742,6 @@ internal class BattMonBluetooth(private val context: Context) :
         alertsDue = false
         deferredSettings = null
         handler.removeCallbacks(syncTimeout)
-        MonitoringService.stop(context, this)
-        if (activity == null && !closed) {
-            closed = true
-            context.unregisterReceiver(bondReceiver)
-        }
         // Save the old client for cleanup after invalidating its queued callbacks.
         val gatt = connection
         connection = null
@@ -762,15 +773,21 @@ internal class BattMonBluetooth(private val context: Context) :
                         return@withConnection
                     }
                 }
-                if (retryInitialConnection(gatt, result)) return@withConnection
+                if (retryInitialConnection(gatt, result, state == BluetoothProfile.STATE_DISCONNECTED)) {
+                    return@withConnection
+                }
                 when {
                     result != BluetoothGatt.GATT_SUCCESS -> fail("Bluetooth connection ended (code $result).")
                     state == BluetoothProfile.STATE_DISCONNECTED -> {
                         closeConnection()
                         status("idle")
                     }
-                    state == BluetoothProfile.STATE_CONNECTED && !gatt.requestMtu(64) && !gatt.discoverServices() ->
-                        fail("Could not discover the BattMon service.")
+                    state == BluetoothProfile.STATE_CONNECTED -> {
+                        linkEstablished = true
+                        if (!gatt.requestMtu(64) && !gatt.discoverServices()) {
+                            fail("Could not discover the BattMon service.")
+                        }
+                    }
                     else -> Unit
                 }
             }
