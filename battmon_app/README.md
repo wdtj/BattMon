@@ -7,7 +7,8 @@ and USB debugging authorized, `flutter run` builds and installs it.
 1. Wake the Feather if its display is asleep. Then hold **D2** for three
    seconds to open pairing and display its `BattMon-XXXX` identifier.
 2. Open BattMon on Android, allow Bluetooth access, and tap **Find BattMon**.
-   Select the identifier that matches the TFT.
+   Tap the entry that matches the Feather's display. A renamed monitor may
+   appear under its saved name in the scan results.
 3. If Android requests a code, enter the six digits shown on the TFT. The app
    reads the latest sample and receives updates at the firmware's polling interval.
 4. On subsequent launches, BattMon automatically connects to the last paired

@@ -1,6 +1,6 @@
 # BattMon requirements review
 
-Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the sleep and reconnection results on 2026-12-19. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
+Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the sleep, reconnection and pairing results through 2026-12-21. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
@@ -82,14 +82,24 @@ attempt without a tap. The dashboard and the following USB poll both showed
 December 19 retest. Its ten-second timeout pattern is covered by the
 [Kotlin retry tests](battmon_app/android/app/src/test/kotlin/com/example/battmon_app/BatterySettingsPacketTest.kt).
 
-On 2026-12-21, the S25 Ultra received the same signed 1.0.4 update as
-the S9+. The two-phone wake test on this version is still pending.
+### Two-phone wake test on 2026-12-21
+
+Both phones ran the signed BattMon 1.0.4 release. We disconnected both
+phones, observed a timer wake, then relaunched both apps during the next
+sleep interval, about 22 seconds before wake. The S9+ logged three
+timeouts (status 133) and the S25 Ultra logged two (status 147). Both
+connected automatically at the next timer wake without tapping **Connect**.
+
+The Feather reported successful RTC restoration 25.3 seconds after sleep
+entry. Both dashboards matched USB at wake (14.61 V) and at the next poll
+30 seconds later (14.62 V). Both samples showed −0.06 A and 56.9% charge.
+Both phones remained connected. The pre-existing gap indicator stayed visible.
 
 ## Work to prioritize
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
 2. **Complete the deep-sleep checks.** Measure current draw and advertising duration, verify button wake and test longer polling intervals under controlled loads.
-3. **Verify pairing recovery and revocation.** Run the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check). Verify removal of an offline and a connected phone and check local recovery after losing all phones.
+3. **Complete the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check).** Verify offline revocation, old-bond rejection after a restart and local recovery after losing all phones.
 4. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
 5. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
 
@@ -123,6 +133,35 @@ margin of **5 percentage points**, then resumed live readings. The remaining
 phone, blocked notifications, a warning still active at reconnect and
 repeated voltage warnings with both phones offline across a Feather power cycle.
 
+## Two-phone pairing check
+
+On 2026-12-21, the Galaxy S9+ and S25 Ultra running BattMon 1.0.4 showed
+the same two codes. Each phone's **This phone** code matched the other
+phone's removable entry. Neither phone offered to remove itself.
+
+On each phone, the confirmation named the monitor and the selected phone
+code and warned about losing access and pending alerts. After **Cancel**
+and **Refresh phones**, both entries remained. Both dashboards matched
+the Feather's next USB reading. The S25 Ultra kept receiving readings
+while the S9+ was disconnected, and the S9+ reconnected without pairing again.
+With the S9+ offline, the S25 Ultra still listed it after both refreshing
+and reopening **Paired phones**.
+
+After the S9+ reconnected, the S25 Ultra removed it and verified that
+only its own entry remained. The S9+ disconnected immediately. A connection
+attempt using the old Android pairing failed while pairing mode was closed.
+The S25 Ultra kept access throughout.
+
+After opening pairing with D2 and pairing the S9+ again, both phones
+reported the same two codes as before. Both matched USB at 14.62 V,
+−0.02 A and 54.6% charge. The monitor retained its name, current calibration,
+10 Ah LiFePO₄ profile, 20% reserve, 20% low-charge threshold, 5 percentage
+point recovery margin, 30-second polling and 60-second display timeout.
+Uptime advanced continuously through the test.
+
+Offline removal, rejection after a restart, pending alert cleanup and
+the local clear-all procedure still need hardware verification.
+
 ## Coverage by requirement
 
 Firmware references below are in [src](BattMonFirmware/src/). Android references cover [Flutter](battmon_app/lib/) and [Kotlin](battmon_app/android/app/src/main/kotlin/com/example/battmon_app/).
@@ -146,13 +185,13 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-014 | Present | BatteryEstimate.h tracks pending, voltage-based and known starting points. RestedVoltage.h uses the Trojan 12 V tables after confirmation in battery_settings.dart. See the bench checks above. |
 | BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
 | BM-016 | Present | AlertJournal.h, BattMonBluetooth.kt and MonitoringService.kt handle per-phone pending events, acknowledgments and background delivery. The [two-phone alert check](#two-phone-alert-check) verified background low-charge delivery, a cleared missed warning and duplicate suppression. |
-| BM-017 | Present | Paired phones can list peer codes and remove a different phone with confirmation and readback. Pairings.h and main.cpp handle the local D0 + D1 hold and separate D2 confirmation. Verify on real devices. |
+| BM-017 | Present | The [two-phone pairing check](#two-phone-pairing-check) verified peer identification, self-removal protection, cancellation, offline listing, connected revocation and re-pairing. Pairings.h and main.cpp handle the local D0 + D1 hold and separate D2 confirmation. |
 | BM-018 | Present | SharedSettings.h checks a revision before the Feather applies a write. Reports refresh clean forms. A conflicting edit stays visible with saving disabled until reload. Firmware tests cover two writes with the same revision. Flutter tests cover refresh, conflicts and local presets. |
 | BM-019 | Present | main.cpp updateDisplay sleeps the panel, disables the backlight and consumes the wake press. Check all buttons, pairing countdown and monitoring with the display off. |
 | BM-020 | Present | sampleMeasurements multiplies same-poll voltage and signed current. Invalid inputs leave power unavailable. Verify both signs and each failed channel. |
 | BM-021 | Present | sampleVoltage runs independently of current integration. It tracks persistence, resets interrupted windows and retains active warnings through invalid readings. Test both recovery boundaries. |
 | BM-022 | Present | NVS holds calibration, settings, warnings and charge checkpoints. Changed totals are saved before sleep. A checksummed RTC snapshot restores sample history and timers only when flash agrees. Exercise power loss during updates. |
-| BM-023 | Present | main.cpp sleepBetweenPolls and BattMonBle.cpp coordinate radio shutdown, timer and button wakes. The [timer wake check](#timer-wake-results-on-2026-12-19) verified RTC restoration at the 30-second setting. |
+| BM-023 | Present | main.cpp sleepBetweenPolls and BattMonBle.cpp coordinate radio shutdown, timer and button wakes. At the 30-second setting, the [timer wake check](#timer-wake-results-on-2026-12-19) verified RTC restoration and the [two-phone wake test](#two-phone-wake-test-on-2026-12-21) verified automatic reconnection. |
 | BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Tests cover invalid inputs, rate changes and HH:MM formatting. Check the LCD and phones together during charging. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. BattMonBluetooth.kt checks for outdated services on paired phones. Both phones displayed the stored name and factory ID. Flutter tests cover remote rename and reset. Verify live changes, lists and notifications after restart on hardware. |
