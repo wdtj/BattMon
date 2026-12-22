@@ -59,6 +59,8 @@ U4 schematic numbers 1..5 are functional identifiers, not physical header positi
 
 U3 is now **Adafruit 1085**, DigiKey **1528-1085-ND**, rather than a bare ADS1115IDGS. Its schematic pin identifiers are its printed breakout labels; do not use the old IC pin numbers.
 
+**Before mounting U3**, locate the power LED jumper in the upper right corner on the back of the breakout. See [Power LED and Jumper, page 12 of the Adafruit guide](adafruit-4-channel-adc-breakouts.pdf#page=12). If the jumper is present, cut the trace across it to disable the green LED and reduce idle draw. The jumper is inaccessible once the module is installed. Leave the ADDR jumper untouched.
+
 | Breakout label | BattMon net / connection |
 | --- | --- |
 | VIN | 3V3 |

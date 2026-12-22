@@ -1,6 +1,6 @@
 # BattMon requirements review
 
-Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the sleep, reconnection and pairing results through 2026-12-21. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
+Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the bench results through 2026-12-22. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
@@ -21,6 +21,148 @@ For bench acceptance, use simulated inputs and a test configuration. Record the 
 1. Select **Wait for full charge**. Reboot during a qualifying charge. Check for **Estimate pending** on the Feather and phone, valid measurements, functioning voltage warnings and no low-charge warning. Verify that the complete detection period must elapse again before both displays show 100%.
 2. At idle current and a simulated 12.24 V, check for approximately 60% flooded and 50% AGM. Confirm **Voltage estimate** survives reboot and clears after full synchronization. Verify that invalid current, active current and out-of-table voltage leave settings unchanged.
 3. Replace the starting point with a known percentage on the same profile and capacity. Verify that the old source label disappears and that a later reserve edit preserves the new estimate. Check that LiFePO4 offers no voltage option.
+
+### Keep current and charge tracking on 2026-12-22
+
+The operator reported a full battery at the start of the test. When we
+opened settings on December 21, BattMon already showed 50.23% and an
+unmeasured gap. We preserved that estimate and the calibration. This
+test checks changes in charge and consistency across displays. The
+absolute percentage and time predictions lack a verified starting point.
+
+We kept the 10 Ah LiFePO₄ profile, 98% charge efficiency, 1.01 Peukert
+exponent and 30-second polling interval. The S9+ and S25 Ultra both
+offered **Keep current**, **Enter percentage** and **Wait for full charge**.
+Neither offered **Use rested voltage** for LiFePO₄.
+
+On the S9+ we selected **Keep current** for both reserve edits. The S25
+Ultra read back the shared settings. Both dashboards and the USB console
+showed **Reserve reached** at 55% and returned to unavailable runtime at
+idle after restoring 20%. The existing gap indicator stayed visible.
+
+| Reserve | Charge in settings | Net counter at a nearby USB poll |
+| ---: | ---: | ---: |
+| 20% before editing | 44.93% | +3.972 Ah |
+| 55% | 44.92% | +3.971 Ah |
+| 20% restored | 44.91% | +3.970 Ah |
+
+The five scheduled readings from 10:29:21 to 10:31:21 were all −0.06 A.
+Over two minutes that predicts a decrease of 0.002 Ah, or 0.02 percentage
+points on this battery. Both changes matched the displayed precision.
+
+The following one-minute checks use three samples 30 seconds apart.
+We integrated the displayed currents by averaging each adjacent pair.
+The net counter uses raw current. The percentage calculation applies the
+profile's efficiency and Peukert correction to the samples first.
+
+| Check and local start time | Current samples (A) | Calculated net change | USB net counter (Ah) | Calculated change (percentage points) | USB estimate |
+| --- | --- | ---: | --- | ---: | --- |
+| Dec 21, 23:58:51, charging sample | −0.16, +7.51, −0.02 | +0.0618 Ah | +4.494 → +4.556 | +0.606 | 50.2% → 50.8% |
+| Dec 22, 10:35:21, load on, charger off | −1.20, −1.23, −1.20 | −0.0203 Ah | +3.962 → +3.941 | −0.204 | 44.8% → 44.6% |
+| Dec 22, 10:38:21, charger test, load off | −0.09, +9.36, −0.06 | +0.0774 Ah | +3.934 → +4.011 | +0.758 | 44.5% → 45.3% |
+
+Both phones and USB showed no runtime at the first loaded sample and
+**02:01** at the second. At +9.36 A and 14.00 V, both phones showed
+**Charging** and matched the USB time to full of **00:37**. At the next
+poll they returned to **Idle** and cleared the projection. The calculations
+agree within display rounding. With only one positive sample per event,
+the duration and actual charge transferred remain unknown. We did not
+independently check the Feather LCD.
+
+The external voltage/current monitor drew power even with the load off.
+For the unloaded check we disconnected both and left the charger off.
+From 10:36:51 to 10:38:21 the readings were −0.09, −0.09, −0.12 and
+−0.09 A. After switching the charger off again, both phones and USB
+agreed on 13.48 V and −0.12 A at 10:40:21.
+
+### Low-current comparison on 2026-12-22
+
+The operator measured **0.010 A** drawn by BattMon's supply branch and
+confirmed it was the only branch connected through the Hall sensor.
+The installed [U3 power LED](Hardware/README.md#ads1115-breakout-wiring)
+remained on. At 10:47:51 and 10:48:21 the Feather reported **−0.12 A**
+at 13.43 V. With discharge negative, the reference is −0.010 A. The
+Feather indicated about **0.11 A more discharge** than the meter.
+This comparison includes BattMon's own draw. It does not isolate LED
+consumption or establish the cause of the discrepancy.
+
+The saved calibration was 11925.343 counts at zero and 29.73517 counts/A.
+One ADC count represents about 34 mA. The difference corresponds to
+roughly three counts. [Idle](BattMonFirmware/src/ChargeDirection.h)
+includes currents below 0.20 A in magnitude, which still count toward
+the estimate. If sustained for 24 hours, a 0.11 A error would add about
+2.64 Ah of apparent discharge on top of actual consumption. This
+projection uses the original calibration and a constant error.
+
+With the charger off, the operator measured **1.071 A** on the external
+load branch alone. The Feather reported **−1.20 A** at 10:52:51,
+10:53:21 and 10:53:51. Assuming BattMon continued to draw 0.010 A,
+the expected total was −1.081 A. The loaded reading indicated about
+0.12 A of excess discharge, similar to the 0.11 A at idle.
+
+With only BattMon drawing again, the Feather read −0.16 A at 10:54:21
+and 10:54:51, about one ADC count from the earlier −0.12 A. The displayed
+change was 1.08 A when the load was added and 1.04 A when it was removed.
+These differ from the measured 1.071 A by 9 mA and 31 mA respectively,
+both less than one ADC count. This suggests a zero offset. The check
+does not resolve a gain error over this range or establish accuracy at
+higher currents or during charging. We kept the original calibration
+throughout this comparison.
+
+For future unloaded checks, disconnect the external monitor as well as
+the load. The 10 mA reference cannot serve as a zero-current capture.
+For [zero calibration](Hardware/SENSOR_WIRING.md#feather-calibration-over-usb),
+verify zero current through the cable with the Hall sensor powered.
+For gain calibration, measure the total current through that cable,
+including any monitor draw.
+
+### Hall sensor calibration and verification on 2026-12-22
+
+The operator independently confirmed zero current through the aperture
+with the Hall sensor powered. At 10:57:18 the Feather accepted a
+16-sample zero capture of **11927.938 counts**. The previous calibration
+would have reported about −0.087 A at that input. The 10:57:51 poll
+still used the previous calibration and showed −0.09 A at 13.36 V.
+
+For the gain capture, the operator confirmed that the meter measured
+**1.081 A total discharge** through the sensor. At 10:59:19 the Feather
+accepted `gain -1.081`. At 10:59:34 it reported that it saved the pair
+to nonvolatile storage. The USB readback matched the proposed values.
+
+| Calibration | Zero (counts) | Gain (counts/A) |
+| --- | ---: | ---: |
+| Before | 11925.343 | 29.73517 |
+| Saved | 11927.938 | 29.94912 |
+
+The next two loaded polls read −1.07 A and −1.04 A, 11 mA and 41 mA
+from the reference used for calibration. The operator then restored
+verified zero current. The next two polls read −0.04 A and −0.00 A.
+One count represents about 33 mA with the new gain.
+
+At 11:01:02 and 11:01:12 two further 16-sample zero checks each
+averaged 11928.062 counts, equivalent to about −4 mA with the saved
+calibration. We discarded both trials with `abort` and confirmed the
+active pair with `c`. The charge estimate remained in place with the
+existing gap. Calibration does not correct past charge drift.
+
+These checks cover short-term repeatability at zero and near the
+discharge reference. Readback after a restart, a separate reference
+load and a measured charging current remain to be checked.
+
+### Confirmed full charge on 2026-12-22
+
+The operator confirmed full charge independently after charging the
+10 Ah LiFePO₄ battery. The last USB poll before synchronization showed
+44.5% with a gap, 14.62 V and +0.03 A. At 11:04:12 the Feather accepted
+`set lifepo4 10 100` over USB and reported that it saved the estimate.
+This was a manual starting point. Automatic full-charge detection
+remained disabled.
+
+At 11:04:21 USB showed **100.0%** with no estimate gap. Both the Galaxy
+S9+ and S25 Ultra displayed 100.0% without the gap warning. The separate
+net counter stayed at +3.935 Ah and retained its historical gap marker.
+The S25 Ultra read back 10 Ah, 20% reserve, 98% efficiency and a 1.01
+Peukert exponent. USB confirmed the saved Hall calibration was unchanged.
 
 ## Deep-sleep bench checks
 
@@ -324,19 +466,19 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-000 | Bench | LCD sleep and adaptive polling exist. Measure whole-assembly battery input over full cycles for both display states and zero, one and two phones. Set a current budget. |
 | BM-001 | Present | main.cpp sampleMeasurements reads A1 using the 16× ratio in [BattMonAdc.h](Common/BattMonAdc.h). Compare against a meter over the specified range. |
 | BM-002 | Present | A0 counts are subtracted from calibrated zero and divided by gain. Verify both signs, range and conductor routing. |
-| BM-003 | Present | Calibration.h and the USB console capture confirmed zero and known signed current, save both together and compare a fresh A1 reading with a meter. Run the assembly checks above. |
+| BM-003 | Present | [USB calibration](#hall-sensor-calibration-and-verification-on-2026-12-22) saved a verified zero and a −1.081 A reference together. Two follow-up zero captures agreed. Check persistence after restart, charging current and A1 voltage against a meter. |
 | BM-004 | Present | main.cpp readHallCounts and Calibration.h gate current on A0 and A2 success and the 4.75–5.25 V supply window. Test both limits and confirm A1 remains available. |
 | BM-005 | Present | ChargeDirection.h uses inclusive ±0.20 A boundaries. Net charge integration retains idle current. Tests cover symmetry and idle loads. |
-| BM-006 | Present | BatteryEstimate.h integrates corrected current and reports percent and Ah. Compare against reference charge cycles for each profile. |
-| BM-007 | Present | BatteryEstimate.h hoursToReserve uses charge above reserve and a smoothed discharge rate. Validate under changing loads. |
+| BM-006 | Present | [Sampled charge and discharge](#keep-current-and-charge-tracking-on-2026-12-22) matched calculated changes within display rounding. Compare against reference charge cycles for each profile. |
+| BM-007 | Present | hoursToReserve uses charge above reserve and a smoothed discharge rate. Both phones and USB showed 02:01 under load. Validate under changing loads. |
 | BM-008 | Present | The [adaptive polling check](#adaptive-polling-on-2026-12-21) verified extension from 30 to 300 seconds, recovery after idle current drift and return to 30 seconds on a sustained load. Check burst-load error. |
 | BM-009 | Present | BatteryEstimate.h profiles and battery_settings.dart offer flooded, AGM and LiFePO₄. Confirm suitable defaults for the installed bank. |
 | BM-010 | Present | Battery settings show the capacity rating basis and allow overrides for capacity, reserve, charge efficiency and Peukert exponent. Verify defaults, custom presets and readback on a second phone. |
 | BM-011 | Partial | BattMonBle.cpp supports two connections and 500–750 ms advertising. main.dart marks stale reports. Confirm concurrent delivery and radio sleep between events. |
 | BM-012 | Present | MonitorClock.h bridges monotonic timestamps across planned sleep using elapsed RTC ticks. main.cpp resumes the previous current sample only after checking retained state. Verify long-run timing and Ah. |
 | BM-013 | Present | detectFullCharge checks positive current below tail, voltage, continuity and duration. Tests cover interruptions and one-time synchronization. Pending startup depends on BM-014. |
-| BM-014 | Present | BatteryEstimate.h tracks pending, voltage-based and known starting points. RestedVoltage.h uses the Trojan 12 V tables after confirmation in battery_settings.dart. See the bench checks above. |
-| BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
+| BM-014 | Present | Both phones and USB verified the [known starting point](#confirmed-full-charge-on-2026-12-22) for the same profile and capacity. Pending and rested-voltage starts still need bench checks. |
+| BM-015 | Present | Both phones and USB showed Reserve reached at 55% reserve and cleared it after restoring 20%. Runtime appeared on the second discharge sample and cleared at idle. Check the exact boundary and LCD. |
 | BM-016 | Present | The [two-phone alert check](#two-phone-alert-check) verified background low-charge delivery, a cleared missed warning and duplicate suppression. The [retention check](#pending-alert-retention-on-2026-12-21) verified that the same pending ID survived removal of another phone until the remaining phone acknowledged it. |
 | BM-017 | Present | The [two-phone pairing check](#two-phone-pairing-check) verified peer identification, self-removal protection, cancellation, offline listing and revocation on connected and offline phones. The [local recovery check](#local-pairing-recovery-on-2026-12-21) verified cancellation, timeout, removal of both phones, rejection of both old bonds after power loss and re-pairing. |
 | BM-018 | Present | SharedSettings.h checks a revision before the Feather applies a write. Reports refresh clean forms. A conflicting edit stays visible with saving disabled until reload. Firmware tests cover two writes with the same revision. Flutter tests cover refresh, conflicts and local presets. |
@@ -345,7 +487,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-021 | Present | sampleVoltage runs independently of current integration. It tracks persistence, resets interrupted windows and retains active warnings through invalid readings. Test both recovery boundaries. |
 | BM-022 | Present | NVS holds calibration, settings, warnings and charge checkpoints. Changed totals are saved before sleep. A checksummed RTC snapshot restores sample history and timers only when flash agrees. Exercise power loss during updates. |
 | BM-023 | Present | The [timer wake check](#timer-wake-results-on-2026-12-19) and [adaptive polling check](#adaptive-polling-on-2026-12-21) verified RTC restoration at 30 through 300 seconds. The [two-phone wake test](#two-phone-wake-test-on-2026-12-21) verified automatic reconnection and the [button wake check](#individual-button-wakes-on-2026-12-21) verified that all three buttons preserved the poll schedule. |
-| BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Tests cover invalid inputs, rate changes and HH:MM formatting. Check the LCD and phones together during charging. |
+| BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Both phones and USB showed 00:37 at +9.36 A. Check the LCD during sustained charging. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. BattMonBluetooth.kt checks for outdated services on paired phones. Both phones displayed the stored name and factory ID. Flutter tests cover remote rename and reset. Verify live changes, lists and notifications after restart on hardware. |
 

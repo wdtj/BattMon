@@ -4710,6 +4710,17 @@
 		)
 		(uuid "e5abc210-04d4-40db-9d5f-43dac1b9ef97")
 	)
+	(text "Before mounting U3, cut the power LED jumper trace on the back to reduce idle draw."
+		(exclude_from_sim no)
+		(at 307.34 223.52 0)
+		(effects
+			(font
+				(size 1.2 1.2)
+			)
+			(justify left)
+		)
+		(uuid "c8bc32de-fd10-4263-a305-08eef7174c6e")
+	)
 	(text "HALL SENSOR / CURRENT DIVIDER"
 		(exclude_from_sim no)
 		(at 20.32 116.84 0)
