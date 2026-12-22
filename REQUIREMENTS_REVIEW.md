@@ -4,7 +4,7 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The current build passed 64 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. USB confirmed [individual wakes from D0, D1 and D2](#individual-button-wakes-on-2026-12-21). Physical sensor accuracy and power consumption remain open.
+The last completed run passed 64 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. Two additional [adaptive polling tests](BattMonFirmware/test/test_battery_settings/test_monitor_sleep.h) compiled but have not run. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. USB confirmed [individual wakes from D0, D1 and D2](#individual-button-wakes-on-2026-12-21). Physical sensor accuracy and power consumption remain open.
 
 ## Calibration and battery settings follow-up
 
@@ -124,10 +124,50 @@ Both phones reconnected with their existing pairings. The S9+ and S25
 Ultra matched USB at 14.61 V, −0.06 A and 53.6% charge. The existing
 gap indicator remained visible.
 
+### Adaptive polling on 2026-12-21
+
+We changed the maximum poll interval from 30 to 300 seconds, left the
+display timeout at 60 seconds and disconnected both phones. A passive
+USB listener recorded the timer wake source, RTC restoration and the
+scheduled samples. Each printed interval applies to the *next* poll.
+Times between USB reports include startup and host USB enumeration.
+
+The first idle run reached 240 seconds. The following sample arrived
+240.4 seconds later. Although the reading was still idle, current had
+ranged from +0.01 A to −0.06 A across the run. This exceeded the 0.05 A
+stability limit, so the Feather returned to 30 seconds before we switched
+on any load.
+
+The next idle run stayed between −0.09 A and −0.06 A. The Feather
+selected the five-minute maximum after six scheduled samples.
+
+| Selected interval | Time between USB reports | Sleep entry to RTC restoration | Current on wake | Next interval |
+| ---: | ---: | ---: | ---: | ---: |
+| 30 s | 30.816 s | 25.297 s | −0.06 A | 30 s |
+| 30 s | 30.828 s | 25.298 s | −0.06 A | 60 s |
+| 60 s | 60.784 s | 55.298 s | −0.09 A | 120 s |
+| 120 s | 120.693 s | 115.239 s | −0.06 A | 240 s |
+| 240 s | 240.593 s | 235.298 s | −0.06 A | 300 s |
+| 300 s | 300.525 s | 295.298 s | −1.23 A | 30 s |
+| 30 s | 30.828 s | 25.298 s | −1.27 A | 30 s |
+
+We switched on the bench load during the final minute of the 300-second
+interval. The Feather woke on its timer, detected the load and returned
+to 30-second polling. The second loaded reading confirmed the shorter
+interval. The net counter fell from +4.602 Ah to +4.548 Ah over the long
+interval. It averages the two endpoint currents, so a change late in the
+interval can overstate discharge. Measuring that error requires an
+independent reference.
+
+After switching the load off, both phones reconnected. The S9+ restored
+the 30-second maximum and the S25 Ultra confirmed it. The display timeout
+remained at 60 seconds. Both dashboards matched USB at 13.38 V, −0.16 A
+and 50.5% charge. The pre-existing gap indicator remained visible.
+
 ## Work to prioritize
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
-2. **Complete the deep-sleep checks.** Measure current draw and advertising duration. Try longer polling intervals under controlled loads.
+2. **Complete the deep-sleep checks.** Measure current draw and advertising duration. Compare net amp-hours with a reference under changing loads at longer polling intervals.
 3. **Complete the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check).** Verify that removing one phone preserves a pending warning for another.
 4. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
 5. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
@@ -263,7 +303,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-005 | Present | ChargeDirection.h uses inclusive ±0.20 A boundaries. Net charge integration retains idle current. Tests cover symmetry and idle loads. |
 | BM-006 | Present | BatteryEstimate.h integrates corrected current and reports percent and Ah. Compare against reference charge cycles for each profile. |
 | BM-007 | Present | BatteryEstimate.h hoursToReserve uses charge above reserve and a smoothed discharge rate. Validate under changing loads. |
-| BM-008 | Present | MonitorTiming.h requires three stable idle samples within 0.05 A before extending 30 s polls up to the configured cap. Check burst-load error. |
+| BM-008 | Present | The [adaptive polling check](#adaptive-polling-on-2026-12-21) verified extension from 30 to 300 seconds, recovery after idle current drift and return to 30 seconds on a sustained load. Check burst-load error. |
 | BM-009 | Present | BatteryEstimate.h profiles and battery_settings.dart offer flooded, AGM and LiFePO₄. Confirm suitable defaults for the installed bank. |
 | BM-010 | Present | Battery settings show the capacity rating basis and allow overrides for capacity, reserve, charge efficiency and Peukert exponent. Verify defaults, custom presets and readback on a second phone. |
 | BM-011 | Partial | BattMonBle.cpp supports two connections and 500–750 ms advertising. main.dart marks stale reports. Confirm concurrent delivery and radio sleep between events. |
@@ -278,7 +318,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-020 | Present | sampleMeasurements multiplies same-poll voltage and signed current. Invalid inputs leave power unavailable. Verify both signs and each failed channel. |
 | BM-021 | Present | sampleVoltage runs independently of current integration. It tracks persistence, resets interrupted windows and retains active warnings through invalid readings. Test both recovery boundaries. |
 | BM-022 | Present | NVS holds calibration, settings, warnings and charge checkpoints. Changed totals are saved before sleep. A checksummed RTC snapshot restores sample history and timers only when flash agrees. Exercise power loss during updates. |
-| BM-023 | Present | At the 30-second setting, the [timer wake check](#timer-wake-results-on-2026-12-19) verified RTC restoration, the [two-phone wake test](#two-phone-wake-test-on-2026-12-21) verified automatic reconnection and the [button wake check](#individual-button-wakes-on-2026-12-21) verified that all three buttons preserved the poll schedule. |
+| BM-023 | Present | The [timer wake check](#timer-wake-results-on-2026-12-19) and [adaptive polling check](#adaptive-polling-on-2026-12-21) verified RTC restoration at 30 through 300 seconds. The [two-phone wake test](#two-phone-wake-test-on-2026-12-21) verified automatic reconnection and the [button wake check](#individual-button-wakes-on-2026-12-21) verified that all three buttons preserved the poll schedule. |
 | BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Tests cover invalid inputs, rate changes and HH:MM formatting. Check the LCD and phones together during charging. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. BattMonBluetooth.kt checks for outdated services on paired phones. Both phones displayed the stored name and factory ID. Flutter tests cover remote rename and reset. Verify live changes, lists and notifications after restart on hardware. |

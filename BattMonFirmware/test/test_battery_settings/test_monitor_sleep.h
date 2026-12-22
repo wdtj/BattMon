@@ -38,6 +38,45 @@ static void test_timer_uses_remaining_time_and_preserves_adaptive_history() {
     TEST_ASSERT_TRUE(polls.missed(now + 315000001));
 }
 
+static void test_active_current_after_long_sleep_restarts_idle_qualification() {
+    for (float sign : {-1.0f, 1.0f}) {
+        // Crossing the active threshold matters even within the 0.05 A stability band.
+        const float idle = sign * 0.18f;
+        const float active = sign * 0.20f;
+        PollSchedule polls;
+        int64_t now = 0;
+        for (int seconds : {30, 30, 60, 120, 240, 300}) {
+            TEST_ASSERT_EQUAL(seconds, polls.schedule(now, idle, false, 300, false));
+            now += seconds * 1000000LL;
+        }
+        PollSchedule restored;
+        memcpy(&restored, &polls, sizeof(restored));
+        TEST_ASSERT_TRUE(restored.due(now));
+        TEST_ASSERT_FALSE(restored.missed(now));
+        for (int i = 0; i < 2; ++i) {
+            TEST_ASSERT_EQUAL(30, restored.schedule(now, active, false, 300, false));
+            TEST_ASSERT_TRUE(restored.remainingUs(now) == 30000000);
+            now += 30000000;
+        }
+        for (int seconds : {30, 30, 60}) {
+            TEST_ASSERT_EQUAL(seconds, restored.schedule(now, idle, false, 300, false));
+            now += seconds * 1000000LL;
+        }
+    }
+}
+
+static void test_idle_drift_across_wakes_resets_the_stable_run() {
+    PollSchedule polls;
+    polls.schedule(0, 0.00f, false, 300, false);
+    polls.schedule(30000000, 0.04f, false, 300, false);
+    PollSchedule restored;
+    memcpy(&restored, &polls, sizeof(restored));
+    // Each step is small, but the whole run spans 0.08 A.
+    TEST_ASSERT_EQUAL(30, restored.schedule(60000000, 0.08f, false, 300, false));
+    TEST_ASSERT_EQUAL(30, restored.schedule(90000000, 0.08f, false, 300, false));
+    TEST_ASSERT_EQUAL(60, restored.schedule(120000000, 0.08f, false, 300, false));
+}
+
 static void test_early_button_refresh_cannot_extend_or_postpone_poll() {
     PollSchedule polls;
     polls.schedule(0, 0, false, 300, false);
@@ -56,5 +95,7 @@ static void test_early_button_refresh_cannot_extend_or_postpone_poll() {
 static void runMonitorSleepTests() {
     RUN_TEST(test_clock_bridges_elapsed_rtc_ticks_and_rejects_bad_wakes);
     RUN_TEST(test_timer_uses_remaining_time_and_preserves_adaptive_history);
+    RUN_TEST(test_active_current_after_long_sleep_restarts_idle_qualification);
+    RUN_TEST(test_idle_drift_across_wakes_resets_the_stable_run);
     RUN_TEST(test_early_button_refresh_cannot_extend_or_postpone_poll);
 }
