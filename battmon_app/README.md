@@ -506,8 +506,17 @@ name, battery configuration, charge estimate and calibration before testing.
 2. Remove B from A. Confirm B disconnects, A continues monitoring and B
    cannot reconnect after the Feather restarts without pairing again.
 3. Re-pair B. Leave A offline during an alert that clears. Remove A from B.
-   After re-pairing, A should receive no old cleared warning. Verify B's
-   pending alerts are unaffected.
+   After re-pairing, A should receive no old cleared warning.
+
+   To test B's pending alert separately, disconnect BattMon on B. Use a
+   BLE client such as nRF Connect on B to subscribe to reports without
+   automatically acknowledging alerts. Trigger and clear a warning from A
+   and restore the original settings. Read B's pending ID, remove A using
+   the [phone directory](#bluetooth-phone-directory) on B, then read B's
+   alerts again. The same nonzero ID should remain. Reconnect BattMon on
+   B and verify one cleared missed warning. After acknowledgment, the ID
+   should read zero. Re-pair A.
+
 4. Let the Feather sleep. Wake it with the buttons held and check that the
    wake press cannot clear anything. Release them, try the hold again, then
    test early release, D0 cancellation and timeout separately.

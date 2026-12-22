@@ -168,9 +168,8 @@ and 50.5% charge. The pre-existing gap indicator remained visible.
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
 2. **Complete the deep-sleep checks.** Measure current draw and advertising duration. Compare net amp-hours with a reference under changing loads at longer polling intervals.
-3. **Complete the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check).** Verify that removing one phone preserves a pending warning for another.
-4. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
-5. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
+3. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
+4. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
 
 ## Two-phone settings check
 
@@ -254,8 +253,35 @@ warning notification for it. The pre-existing charge gap remained visible.
 The monitor retained its name, current calibration, 10 Ah LiFePO₄ profile,
 20% reserve, restored alert settings and 60-second display timeout.
 
-The S25 Ultra received its warning before removal. Preserving a pending
-warning for the remaining phone still needs hardware verification.
+### Pending alert retention on 2026-12-21
+
+For the remaining [pairing recovery check](battmon_app/README.md#pairing-recovery-bench-check),
+we disconnected BattMon on the S25 Ultra and used nRF Connect on that
+phone to subscribe to reports. This let us read the S25 Ultra’s pending
+alerts without acknowledging them. The S9+ stayed connected in BattMon.
+
+With 50.4% estimated charge, the S9+ raised the low-charge threshold
+from 20% to 55%, then restored it to 20%. The recovery margin stayed at
+5 percentage points. We checked the following values on the S25 Ultra.
+
+| When the S25 Ultra read the alert characteristic | Active warnings | Pending low-charge ID |
+| --- | --- | ---: |
+| Before the test | None | 0 |
+| After raising the threshold | Low charge | 4 |
+| After restoring the threshold | None | 4 |
+| After removing the S9+ | None | 4 |
+| After reconnecting BattMon on the S25 Ultra | None | 0 |
+
+The S9+ disconnected and the updated directory listed only the S25 Ultra.
+BattMon on the S25 Ultra showed **Low battery charge · Cleared** under
+**Missed alerts**. Android posted one warning notification. A fresh read
+in nRF Connect confirmed that the Feather had cleared the pending ID.
+
+After D2 pairing restored the S9+, both phones listed the original two
+codes. Reconnecting BattMon on the S25 Ultra a second time left the
+existing missed alert visible and produced no second warning notification.
+The S25 Ultra confirmed the restored 20% threshold and 5 percentage point
+margin. Both phones showed 13.38 V, −0.12 A and 50.3% charge.
 
 ### Local pairing recovery on 2026-12-21
 
@@ -311,7 +337,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-013 | Present | detectFullCharge checks positive current below tail, voltage, continuity and duration. Tests cover interruptions and one-time synchronization. Pending startup depends on BM-014. |
 | BM-014 | Present | BatteryEstimate.h tracks pending, voltage-based and known starting points. RestedVoltage.h uses the Trojan 12 V tables after confirmation in battery_settings.dart. See the bench checks above. |
 | BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
-| BM-016 | Present | AlertJournal.h, BattMonBluetooth.kt and MonitoringService.kt handle per-phone pending events, acknowledgments and background delivery. The [two-phone alert check](#two-phone-alert-check) verified background low-charge delivery, a cleared missed warning and duplicate suppression. |
+| BM-016 | Present | The [two-phone alert check](#two-phone-alert-check) verified background low-charge delivery, a cleared missed warning and duplicate suppression. The [retention check](#pending-alert-retention-on-2026-12-21) verified that the same pending ID survived removal of another phone until the remaining phone acknowledged it. |
 | BM-017 | Present | The [two-phone pairing check](#two-phone-pairing-check) verified peer identification, self-removal protection, cancellation, offline listing and revocation on connected and offline phones. The [local recovery check](#local-pairing-recovery-on-2026-12-21) verified cancellation, timeout, removal of both phones, rejection of both old bonds after power loss and re-pairing. |
 | BM-018 | Present | SharedSettings.h checks a revision before the Feather applies a write. Reports refresh clean forms. A conflicting edit stays visible with saving disabled until reload. Firmware tests cover two writes with the same revision. Flutter tests cover refresh, conflicts and local presets. |
 | BM-019 | Present | The [button wake check](#individual-button-wakes-on-2026-12-21) verified page retention and that D2 requires a fresh hold to open pairing. Check countdown expiry and continued monitoring with the display off. |
