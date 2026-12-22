@@ -4,7 +4,7 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The current build passed 64 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. Physical sensor accuracy, power consumption and button wake remain unverified.
+The current build passed 64 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. USB confirmed a D0 wake during the [local recovery check](#local-pairing-recovery-on-2026-12-21). Individual button tests, physical sensor accuracy and power consumption remain open.
 
 ## Calibration and battery settings follow-up
 
@@ -98,8 +98,8 @@ Both phones remained connected. The pre-existing gap indicator stayed visible.
 ## Work to prioritize
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
-2. **Complete the deep-sleep checks.** Measure current draw and advertising duration, verify button wake and test longer polling intervals under controlled loads.
-3. **Complete the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check).** Verify offline revocation, old-bond rejection after a restart and local recovery after losing all phones.
+2. **Complete the deep-sleep checks.** Measure current draw and advertising duration, test each wake button separately and try longer polling intervals under controlled loads.
+3. **Complete the [pairing recovery bench check](battmon_app/README.md#pairing-recovery-bench-check).** Verify that removing one phone preserves a pending warning for another.
 4. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
 5. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
 
@@ -165,8 +165,60 @@ journal write fails. On startup, the firmware reconciles pending alerts
 with the remaining bonds. After another restart and re-pairing, the removed
 phone had no old alerts and the other phone retained its original alert ID.
 
-Offline removal, rejection after a restart, pending alert cleanup and
-the local clear-all procedure still need hardware verification.
+### Offline revocation on 2026-12-21
+
+With the S9+ disconnected and estimated charge at 53.8%, the S25 Ultra
+raised the low-charge threshold from 20% to 55%. The S25 Ultra displayed
+the warning and Android posted one notification. Restoring the threshold
+to 20% cleared the warning. The recovery margin stayed at 5 percentage
+points throughout.
+
+The S25 Ultra removed the offline S9+ and confirmed that only its own
+entry remained. After a Feather reset, the S25 Ultra reconnected without
+pairing again. With pairing closed, the S9+ tried its old bond and
+disconnected with Bluetooth code 22. The S25 Ultra still listed only itself.
+
+After D2 pairing, both phones listed the original two phone codes. Across
+two 30-second polls, both dashboards matched USB at 14.62 V, −0.06 A and
+53.7% charge. The S9+ showed no missed warning and Android logged no
+warning notification for it. The pre-existing charge gap remained visible.
+The monitor retained its name, current calibration, 10 Ah LiFePO₄ profile,
+20% reserve, restored alert settings and 60-second display timeout.
+
+The S25 Ultra received its warning before removal. Preserving a pending
+warning for the remaining phone still needs hardware verification.
+
+### Local pairing recovery on 2026-12-21
+
+With both phones disconnected, a six-second D0 + D1 hold woke the Feather
+without starting the removal countdown. USB reported a D0 wake and RTC
+restoration 19.558 seconds after sleep entry. With the display awake, a
+second hold started the countdown and releasing after two seconds canceled
+it. Both phones reconnected with their original pairings. The Feather
+reported 53.7% charge and +4.849 Ah net before and after sleep.
+
+Two more five-second holds reached the removal prompt. Tapping D0 after
+release canceled the first attempt. The second prompt expired after
+15 seconds. Both phones refreshed their lists and still showed both
+original entries.
+
+On the final attempt, a separate D2 press confirmed removal. Both phones
+disconnected and the Feather displayed **Pairings cleared**. After a power
+cycle with pairing closed, neither old bond restored access. BattMon on
+the S9+ reported Bluetooth code 22 and the S25 Ultra reported code 19.
+
+The last USB sample before power loss showed +4.847 Ah net. The first
+sample after startup showed +4.849 Ah, consistent with restoring the last
+saved checkpoint. The charge estimate stayed at 53.7% and the unmeasured
+gap indicator remained visible.
+
+After pairing again, the S9+ listed only itself. After the S25 Ultra
+paired, each phone listed both original phone codes and correctly identified
+itself. Both dashboards matched USB at 14.62 V and 53.7% as the current
+changed from −0.06 A to −0.02 A. The monitor retained its name, current
+calibration, 10 Ah LiFePO₄ profile, 20% reserve, 20% low-charge threshold,
+5 percentage point recovery margin, 30-second polling and 60-second
+display timeout.
 
 ## Coverage by requirement
 
@@ -191,7 +243,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-014 | Present | BatteryEstimate.h tracks pending, voltage-based and known starting points. RestedVoltage.h uses the Trojan 12 V tables after confirmation in battery_settings.dart. See the bench checks above. |
 | BM-015 | Present | Runtime requires consecutive discharging samples and resets on idle or invalid input. Check Reserve reached on both displays at the boundary. |
 | BM-016 | Present | AlertJournal.h, BattMonBluetooth.kt and MonitoringService.kt handle per-phone pending events, acknowledgments and background delivery. The [two-phone alert check](#two-phone-alert-check) verified background low-charge delivery, a cleared missed warning and duplicate suppression. |
-| BM-017 | Present | The [two-phone pairing check](#two-phone-pairing-check) verified peer identification, self-removal protection, cancellation, offline listing, connected revocation and re-pairing. Pairings.h and main.cpp handle the local D0 + D1 hold and separate D2 confirmation. |
+| BM-017 | Present | The [two-phone pairing check](#two-phone-pairing-check) verified peer identification, self-removal protection, cancellation, offline listing and revocation on connected and offline phones. The [local recovery check](#local-pairing-recovery-on-2026-12-21) verified cancellation, timeout, removal of both phones, rejection of both old bonds after power loss and re-pairing. |
 | BM-018 | Present | SharedSettings.h checks a revision before the Feather applies a write. Reports refresh clean forms. A conflicting edit stays visible with saving disabled until reload. Firmware tests cover two writes with the same revision. Flutter tests cover refresh, conflicts and local presets. |
 | BM-019 | Present | main.cpp updateDisplay sleeps the panel, disables the backlight and consumes the wake press. Check all buttons, pairing countdown and monitoring with the display off. |
 | BM-020 | Present | sampleMeasurements multiplies same-poll voltage and signed current. Invalid inputs leave power unavailable. Verify both signs and each failed channel. |
