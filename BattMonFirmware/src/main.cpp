@@ -120,7 +120,9 @@ Button pairButton{2, HIGH};
 /// Calibration used for samples after setup loads or seeds NVS.
 CurrentCalibration currentCalibration = benchCalibration;
 CalibrationSession calibration;
-int64_t usbAwakeUntilUs = 0;  // Let the host receive replies even with the panel asleep.
+// Allow USB replies to drain and a brief bus reset to finish before sleeping.
+constexpr int64_t usbGraceUs = 5 * 1000000LL;
+int64_t usbAwakeUntilUs = 0;
 /// Serial diagnostic label indicating how the active calibration was obtained.
 const char* calibrationSource = "bench fallback";
 
@@ -474,11 +476,11 @@ bool handleSerial() {
     static size_t length = 0;
     static bool overflow = false;
     if (calibration.expire(monitorTimeUs())) {
-        usbAwakeUntilUs = monitorTimeUs() + 5000000;
+        usbAwakeUntilUs = monitorTimeUs() + usbGraceUs;
         Serial.println("Calibration expired. No changes saved.");
     }
     while (Serial.available()) {
-        usbAwakeUntilUs = monitorTimeUs() + 5000000;
+        usbAwakeUntilUs = monitorTimeUs() + usbGraceUs;
         const char byte = Serial.read();
         if (byte == '\r' || byte == '\n') {
             const bool reject = overflow;
@@ -881,8 +883,12 @@ bool armButtons() {
 
 void sleepBetweenPolls() {
     static int64_t retryAtUs = 0;
-    if (displayAwake || calibration.active() || !buttonsIdle()) return;
     const int64_t now = monitorTimeUs();
+    // TinyUSB stays ready on a configured, active host even with COM closed.
+    // Serial's bool only reports an open terminal. A power-only cable never
+    // enumerates, and a suspended or unplugged host stops renewing the hold.
+    if (tud_ready()) usbAwakeUntilUs = now + usbGraceUs;
+    if (displayAwake || calibration.active() || !buttonsIdle()) return;
     // Avoid dismantling Bluetooth for a fraction of a second.
     constexpr int64_t minimumSleepUs = 1000000;
     if (now < usbAwakeUntilUs || now < retryAtUs ||
@@ -897,7 +903,8 @@ void sleepBetweenPolls() {
     }
     if (!battmonBle::pauseForSleep()) return;
     const int64_t remaining = polls.remainingUs(monitorTimeUs());
-    if (!buttonsIdle() || remaining < minimumSleepUs ||
+    // A host can finish enumerating while we checkpoint and pause advertising.
+    if (tud_ready() || !buttonsIdle() || remaining < minimumSleepUs ||
         esp_sleep_enable_timer_wakeup(remaining) != ESP_OK) {
         battmonBle::cancelSleep();
         return;

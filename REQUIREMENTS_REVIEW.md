@@ -1,6 +1,6 @@
 # BattMon requirements review
 
-Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the bench results through 2026-12-22. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
+Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the bench results through 2026-12-26. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
@@ -146,8 +146,9 @@ active pair with `c`. The charge estimate remained in place with the
 existing gap. Calibration does not correct past charge drift.
 
 These checks cover short-term repeatability at zero and near the
-discharge reference. Readback after a restart, a separate reference
-load and a measured charging current remain to be checked.
+discharge reference. The [USB bench check](#usb-bench-check-on-2026-12-26)
+confirmed readback after restart. A separate reference load and a
+measured charging current remain to be checked.
 
 ### Confirmed full charge on 2026-12-22
 
@@ -168,7 +169,7 @@ Peukert exponent. USB confirmed the saved Hall calibration was unchanged.
 
 The target is the [Adafruit ESP32-S3 Reverse TFT Feather](https://learn.adafruit.com/esp32-s3-reverse-tft-feather/pinouts). The [ESP-IDF sleep configuration](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/system/sleep_modes.html) uses the RTC timer, active-low EXT0 on GPIO0 and active-high EXT1 on GPIO1 and GPIO2. The internal [RTC oscillator](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/system/system_time.html) can drift. Compare actual poll spacing and elapsed charge against an independent reference.
 
-1. Use a current logger at the assembly input and an independent BLE scanner. USB serial disappears during deep sleep. Set a 5 s screen timeout and 30 s maximum poll time. Disconnect all phones and close pairing. Expect a low-current interval followed by recurring polls with the display dark and at least five seconds of advertising after each restart. Measure the controller and peripheral loads together.
+1. Use a current logger at the assembly input and an independent BLE scanner. Run on independent power with the PC USB data cable disconnected. Set a 5 s screen timeout and 30 s maximum poll time. Disconnect all phones and close pairing. Expect a low-current interval followed by recurring polls with the display dark and at least five seconds of advertising after each restart. Measure the controller and peripheral loads together.
 2. Set the maximum to 300 s, provide steady idle readings and check that intervals grow up to the cap across wakes. Measure the delay from one acquisition to the next, including boot time. The timer should use only the time left after advertising and shutdown. Apply a simulated sustained load and confirm 30 s polling resumes.
 3. From a detail page, let the board sleep. Wake with each button in separate cycles. Check for a fresh reading on the same page. Keep D2 held through wake and verify that only a new three-second press opens pairing. Check that an early wake never delays the original poll.
 4. Leave pairing open, then connect one and two phones. Verify continued polling with the LCD dark, including a connection begun near the end of advertising. Disconnect one phone and confirm the other keeps receiving reports. Disconnect both and confirm the reconnect window before sleep.
@@ -176,20 +177,36 @@ The target is the [Adafruit ESP32-S3 Reverse TFT Feather](https://learn.adafruit
 
 The [clock and scheduling tests](BattMonFirmware/test/test_battery_settings/test_monitor_sleep.h) and [estimator sleep tests](BattMonFirmware/test/test_battery_settings/test_estimate_sleep.h) simulate the timing and checkpoint logic. They do not exercise the physical pins, BLE stack or RTC hardware.
 
+### USB bench check on 2026-12-26
+
+Before the change, Windows recorded a removal of the Feather about every
+30.8 seconds. COM10 reported a timer wake and restored RTC state after
+25.3 seconds of sleep. The repeated USB enumeration caused connection
+sounds even with the serial terminal closed.
+
+After updating the firmware, we left COM10 closed for more than two
+minutes after restart. Windows recorded no Feather removals across the
+60-second display timeout and the next two poll intervals. Opening the
+port and sending `c` confirmed that the Feather loaded 11927.938 counts
+at zero and 29.94912 counts/A from NVS. At 12:10:01 the Feather reported
+151 seconds of uptime, 30-second polling and 100.0% charge with the
+expected gap after a restart. The next poll at 12:10:31 showed 181 seconds
+of uptime. Both readings were 14.62 V and +0.06 A. Windows logged no
+Feather removal during either poll.
+
 ### Checking automatic reconnection at timer wake
 
 1. With a 30-second polling interval, let the display time out. Record the
-   Feather's USB uptime, charge and gap indicator. Listen at 115200 baud
-   without sending commands. Incoming bytes delay sleep.
-2. Use **Settings > Disconnect** on both phones. Leave the apps disconnected
-   through two USB reappearances. Reopen the port at each wake and look for
-   `Wake: timer` and `RTC state restored`. The elapsed time includes startup
-   through state restoration. USB timing also includes host enumeration.
-   Use a current logger for power and a BLE scanner for advertising duration.
-3. While the port is absent again, launch a fresh instance of BattMon on
-   each phone. Returning from Home leaves a manual disconnect in effect.
-   Leave **Connect** untouched and check whether both dashboards receive
-   readings at the next wake. Compare the following poll with USB output
+   Feather's USB uptime, charge and gap indicator at 115200 baud.
+2. Use **Settings > Disconnect** on both phones. With the Feather powered
+   independently, disconnect the USB data cable. Closing the terminal
+   alone leaves the host active. Observe two sleep and wake cycles using
+   a current logger and an independent BLE scanner.
+3. During sleep, launch a fresh instance of BattMon on each phone.
+   Returning from Home leaves a manual disconnect in effect. Leave
+   **Connect** untouched and check whether both dashboards receive
+   readings at the next wake. Reconnect USB and look for `Wake: timer`
+   and `RTC state restored`. Compare the following poll with both phones
    and check that uptime includes the time asleep.
 
 During the connected baseline on 2026-12-18, the Galaxy S9+ matched the
@@ -466,7 +483,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-000 | Bench | LCD sleep and adaptive polling exist. Measure whole-assembly battery input over full cycles for both display states and zero, one and two phones. Set a current budget. |
 | BM-001 | Present | main.cpp sampleMeasurements reads A1 using the 16× ratio in [BattMonAdc.h](Common/BattMonAdc.h). Compare against a meter over the specified range. |
 | BM-002 | Present | A0 counts are subtracted from calibrated zero and divided by gain. Verify both signs, range and conductor routing. |
-| BM-003 | Present | [USB calibration](#hall-sensor-calibration-and-verification-on-2026-12-22) saved a verified zero and a −1.081 A reference together. Two follow-up zero captures agreed. Check persistence after restart, charging current and A1 voltage against a meter. |
+| BM-003 | Present | [USB calibration](#hall-sensor-calibration-and-verification-on-2026-12-22) saved a verified zero and a −1.081 A reference together. The calibration survived a restart. Check charging current and A1 voltage against a meter. |
 | BM-004 | Present | main.cpp readHallCounts and Calibration.h gate current on A0 and A2 success and the 4.75–5.25 V supply window. Test both limits and confirm A1 remains available. |
 | BM-005 | Present | ChargeDirection.h uses inclusive ±0.20 A boundaries. Net charge integration retains idle current. Tests cover symmetry and idle loads. |
 | BM-006 | Present | [Sampled charge and discharge](#keep-current-and-charge-tracking-on-2026-12-22) matched calculated changes within display rounding. Compare against reference charge cycles for each profile. |

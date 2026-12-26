@@ -305,13 +305,20 @@ the maximum at 30 seconds.
 
 ### Deep sleep and reconnecting
 
-With the display asleep, no phone connected and pairing closed, the
-Feather can pause Bluetooth and sleep until the next scheduled poll.
+With the display asleep, no phone connected, pairing closed and no
+active USB host, the Feather can pause Bluetooth and sleep until the
+next scheduled poll.
 It allows at least five seconds of advertising after startup and keeps
 the radio available for at least five seconds after the last disconnect.
 It stays awake if it cannot save a checkpoint or confirm the radio is idle.
-USB serial disconnects during deep sleep. A staged USB calibration holds the
-Feather awake until confirmation, cancellation or the five-minute timeout.
+
+On the bench, the Feather stays awake while a computer has an active USB
+data connection, even with the serial terminal closed. This keeps the COM
+port available between polls. The display still times out and the polling
+schedule is unchanged. A power-only connection does not keep the Feather
+awake. After the host disconnects or suspends USB, a five-second grace
+period lets the bus recover before sleep can resume. A staged calibration
+still holds the Feather awake until confirmation, cancellation or timeout.
 
 A timer wake takes a reading with the display dark, checks warnings,
 resumes advertising and schedules the next poll. A button wake also takes
