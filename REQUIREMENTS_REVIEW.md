@@ -194,6 +194,71 @@ expected gap after a restart. The next poll at 12:10:31 showed 181 seconds
 of uptime. Both readings were 14.62 V and +0.06 A. Windows logged no
 Feather removal during either poll.
 
+### Independent power check on 2026-12-26
+
+COM10 stayed connected until the first manual unplug at 12:19:03.
+Two manual USB disconnects ended in fresh boots. In both cases the
+first poll after reconnecting showed one second of uptime, 100.0%
+charge with a gap and no timer-wake report. During the second test,
+the display stayed dark after a D0 press. The PC saw BattMon-8D21
+advertising before and after the disconnect. The only intervening
+Bluetooth event was a [Windows out-of-range indication](https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.advertisement.bluetoothleadvertisementreceivedeventargs)
+at −127 dBm. Neither test demonstrated a wake from deep sleep.
+
+The operator confirmed that JP1 was open and the Feather had no separate
+battery. Unplugging USB therefore cut power to the Feather. In the
+[schematic](Hardware/BattMon.kicad_sch), the Hall sensor uses the 5 V
+rail upstream of D5 and JP1. The Feather's USB pin is on `5V_ESP`
+downstream of JP1. Keep JP1 open when using USB power. A standalone USB
+wall adapter can power the Feather without a PC data connection.
+
+For the follow-up we powered the Feather from a USB wall adapter with
+JP1 open. The phones stayed disconnected. A Windows BLE scanner filtered
+for the BattMon service and the address of BattMon-8D21. We excluded
+out-of-range notifications and counted multiple packets from a single
+wake window only once.
+
+| First packet received | Time since previous window |
+| --- | ---: |
+| 12:30:44.893 | — |
+| 12:31:17.963 | 33.1 s |
+| 12:31:45.730 | 27.8 s |
+| 12:32:18.798 | 33.1 s |
+
+These four windows averaged 31.3 seconds apart, consistent with the
+30-second poll schedule. The PC missed the first expected window after
+display timeout. Reception times do not measure exact wake times, time
+asleep or current draw.
+
+### Feather USB power measurements on 2026-12-26
+
+With JP1 open, a USB meter between the wall adapter and the Feather
+measured only the loads supplied through the Feather's USB port.
+The battery supplied the Hall sensor and carrier regulator separately.
+The meter showed 0.14 A with the screen lit and 0.12 A with the screen
+dark and both phones connected. With no phones connected it displayed
+0.00 A between wakes and peaked at 0.12 A during a wake. The 0.01 A
+display step limits the usefulness of an instantaneous sleep reading.
+
+For the comparison, the screen stayed dark and polling remained at
+30 seconds. We used changes in the meter's cumulative Wh counter and
+timed the readings with the PC clock. Each interval excludes the time
+spent changing connections.
+
+| Connected phones | Approximate interval | Meter start → end | Energy used | Average USB power |
+| --- | ---: | ---: | ---: | ---: |
+| S9+ only | 2 min | 0.011 → 0.033 Wh | 0.022 Wh | 0.66 W |
+| None | 4 min | 0.038 → 0.045 Wh | 0.007 Wh | 0.105 W |
+
+Dividing energy by hours gives about **84% lower average USB power**
+with no phones connected. At the reported 5.05 V, the disconnected
+average corresponds to about **21 mA**, including wake periods. Windows
+received six distinct advertising bursts during that interval. Manual
+timing and the 0.001 Wh counter step make this an approximate comparison.
+The readings do not isolate the sleep-only current or establish total
+battery draw. Those require finer current logging and measurement at
+the complete assembly's battery input.
+
 ### Checking automatic reconnection at timer wake
 
 1. With a 30-second polling interval, let the display time out. Record the
@@ -253,6 +318,28 @@ The Feather reported successful RTC restoration 25.3 seconds after sleep
 entry. Both dashboards matched USB at wake (14.61 V) and at the next poll
 30 seconds later (14.62 V). Both samples showed −0.06 A and 56.9% charge.
 Both phones remained connected. The pre-existing gap indicator stayed visible.
+
+### Two-phone reconnection on wall power on 2026-12-26
+
+The Feather ran on a USB wall adapter with JP1 open. The S9+ used
+Wi-Fi debugging and the S25 Ultra used USB debugging. Both ran
+BattMon 1.0.4 and communicated with the Feather over Bluetooth.
+
+We closed both apps at 17:12:56. After a quiet interval, the PC received
+a BattMon advertisement at 17:13:35. We relaunched both apps at 17:13:43
+without tapping **Connect** or pressing a Feather button. Both showed
+**Connecting** and retried until the Feather became reachable.
+
+| Phone | Failed attempts in the Android log | Successful attempt |
+| --- | --- | ---: |
+| Galaxy S9+ | Four with status 133 | 5 |
+| Galaxy S25 Ultra | One with status 147 | 2 |
+
+Both dashboards showed 14.59 V on connection and 14.60 V at the next
+poll. Both showed +0.10 A, 100.0% charge and the existing gap warning.
+We left both phones monitoring. The Feather had no USB data connection,
+so this verifies automatic reconnection and matching updates without
+an independent reading of the RTC wake source.
 
 ### Individual button wakes on 2026-12-21
 
@@ -480,7 +567,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 
 | ID | Status | Evidence and remaining check |
 | --- | --- | --- |
-| BM-000 | Bench | LCD sleep and adaptive polling exist. Measure whole-assembly battery input over full cycles for both display states and zero, one and two phones. Set a current budget. |
+| BM-000 | Bench | [USB meter readings](#feather-usb-power-measurements-on-2026-12-26) cover the Feather input with and without sleep. Measure whole-assembly battery input over full cycles for both display states and zero, one and two phones. Set a current budget. |
 | BM-001 | Present | main.cpp sampleMeasurements reads A1 using the 16× ratio in [BattMonAdc.h](Common/BattMonAdc.h). Compare against a meter over the specified range. |
 | BM-002 | Present | A0 counts are subtracted from calibrated zero and divided by gain. Verify both signs, range and conductor routing. |
 | BM-003 | Present | [USB calibration](#hall-sensor-calibration-and-verification-on-2026-12-22) saved a verified zero and a −1.081 A reference together. The calibration survived a restart. Check charging current and A1 voltage against a meter. |
