@@ -259,6 +259,95 @@ The readings do not isolate the sleep-only current or establish total
 battery draw. Those require finer current logging and measurement at
 the complete assembly's battery input.
 
+### Five-minute idle polling on 2026-12-26
+
+With the Feather still on the metered USB wall adapter, we raised the
+maximum poll interval from 30 to 300 seconds using **Keep current**.
+After the battery charger was switched off, the app reported intervals
+of 60, 120, 240 and 300 seconds at 17:37:24, 17:38:24, 17:40:24 and
+17:44:26 respectively. Current ranged from 0.00 to +0.03 A during
+that sequence.
+
+With both apps disconnected, the PC received the first Bluetooth
+advertisements of two successive wake windows at 17:49:23.875 and
+17:54:23.440, **299.565 seconds apart**. This confirms the expected
+cadence within the timing uncertainty of Bluetooth reception.
+
+The USB meter started at 0.197 Wh. The ten-minute endpoint was missed.
+The next available total, 24.63 Wh on December 28, includes time after
+the test ended. It cannot establish average USB power at 300 seconds.
+
+### Adaptive polling repeat on 2026-12-28
+
+Both phones showed a 300-second idle interval before disconnecting.
+The meter read 24.72 Wh at approximately 11:00:42. During the next
+ten minutes the PC received 14 distinct advertising bursts, with the
+first packets of successive bursts about 28 to 95 seconds apart. The
+receiver can miss bursts. Even so, the Feather clearly woke more often
+than once every five minutes during this run.
+
+The ending reading of 24.75 Wh was taken around 11:17. The 0.03 Wh
+increase over roughly 17 minutes gives **about 0.11 W** on the Feather
+USB supply. One 0.01 Wh counter step over that interval corresponds to
+about 0.036 W. There were 25 observed bursts by 11:17:26. This result
+cannot establish the power savings of sustained five-minute polling.
+
+The monitored battery feed was disconnected at the end of the test.
+The Feather remained powered by USB. On reconnection the S9+ reported an
+active low-voltage warning with 0.02 V and no current reading. An active
+voltage warning forces 30-second polling even when the configured
+maximum is 300 seconds. The Bluetooth log cannot establish the exact
+onset of the warning.
+
+We restored the maximum using **Keep current**. Reopening settings on
+the S9+ confirmed a 30-second maximum and a 60-second display timeout.
+After the battery feed was restored, the warning cleared and both phones
+showed approximately 13.30 V. The S9+ still indicated the existing gap
+in the charge estimate.
+
+### Extended adaptive polling check on 2026-12-28
+
+The monitored battery stayed connected with the external load and
+charger off. The USB wall adapter powered the Feather through the meter.
+The S9+ showed 13.30 V, +0.03 A and a 300-second idle interval before
+the last phone disconnected at 11:50. The first wake was seen at 11:55,
+followed by two more windows about 30 seconds apart.
+
+With both phones disconnected and the display dark, the USB meter
+rose from 25.07 Wh at about 11:56 to 25.11 Wh at about 13:22. The
+0.04 Wh increase over 86 minutes gives **about 0.028 W** average USB
+power. This was roughly **73% lower** than the earlier 0.105 W reading
+at fixed 30-second polling. The comparison is approximate. The new
+reading spans only four counter steps, each equivalent to about 0.007 W
+over this interval. The earlier measurement lasted only four minutes.
+Both measurements cover the Feather USB supply alone.
+
+The PC observed 35 distinct advertising windows over 86 minutes,
+including 24 in the first hour. We grouped receptions separated by
+at most ten seconds into one window. The first sustained run of
+five-minute intervals began at 12:19.
+
+| First advertisement received | Time since previous window |
+| --- | ---: |
+| 12:19:11.655 | 242.167 s |
+| 12:24:13.723 | 302.068 s |
+| 12:29:09.860 | 296.137 s |
+| 12:34:12.866 | 303.006 s |
+| 12:39:13.609 | 300.743 s |
+
+Those four intervals averaged 300.49 seconds. Another four from
+12:53:50.352 to 13:13:52.041 averaged 300.42 seconds. Elsewhere
+the log shows bursts as close as 27 seconds apart. Gaps of 330 and
+361 seconds exceed the configured maximum and may include missed
+advertisements. The power figure therefore describes adaptive operation
+with a 300-second maximum. It cannot isolate power at a fixed five-minute
+interval or explain why the schedule changed.
+
+Both phones resumed monitoring. The S9+ showed 13.30 V and no active
+voltage warning. We used **Keep current** and reopened the settings to
+verify the restored 30-second maximum and 60-second display timeout.
+The existing gap in the charge estimate remained visible.
+
 ### Checking automatic reconnection at timer wake
 
 1. With a 30-second polling interval, let the display time out. Record the
