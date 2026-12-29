@@ -291,24 +291,25 @@ values in whole seconds. The Feather stores them across restarts. Select
   At 30 the cadence stays fixed. With a higher limit, three consecutive
   idle readings with a total spread no greater than 0.05 A allow the next
   interval to double. It continues doubling up to your limit. The dashboard
-  shows the extended interval. Each phone uses that interval to detect
-  stale readings.
+  shows the extended reporting interval. Each phone uses that interval
+  to detect stale readings. The Feather still schedules measurements
+  every 30 seconds during extended intervals to track charge and warnings.
 - **Feather display timeout** defaults to 60 seconds. Choose 5–3,600 seconds.
   The first button press wakes the screen without performing the button's
   other action. Bluetooth traffic and measurement updates leave it asleep.
   Monitoring and warning checks continue.
 
 Charging, discharging, invalid readings, active or pending warnings and
-full-charge detection use the 30-second interval. A change between polls
-can go undetected until the next sample. For the quickest response, keep
-the maximum at 30 seconds.
+full-charge detection use the 30-second interval. A load that starts
+and stops between measurements can still go undetected. For the most
+frequent Bluetooth reconnect opportunities, keep the maximum at 30 seconds.
 
 ### Deep sleep and reconnecting
 
 With the display asleep, no phone connected, pairing closed and no
 active USB host, the Feather can pause Bluetooth and sleep until the
-next scheduled poll.
-It allows at least five seconds of advertising after startup and keeps
+next scheduled measurement.
+It allows at least five seconds of advertising after BLE startup and keeps
 the radio available for at least five seconds after the last disconnect.
 It stays awake if it cannot save a checkpoint or confirm the radio is idle.
 
@@ -320,8 +321,10 @@ awake. After the host disconnects or suspends USB, a five-second grace
 period lets the bus recover before sleep can resume. A staged calibration
 still holds the Feather awake until confirmation, cancellation or timeout.
 
-A timer wake takes a reading with the display dark, checks warnings,
-resumes advertising and schedules the next poll. A button wake also takes
+A timer wake takes a reading with the display dark and checks warnings.
+An intermediate idle check can return to sleep without starting Bluetooth.
+A regular report or a condition requiring fast polling restarts advertising.
+A button wake also takes
 a fresh reading and restores the last page. Release the button before
 pressing it again. A wake press cannot advance the page or open pairing.
 An early refresh can shorten the next interval if conditions change.

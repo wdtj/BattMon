@@ -4,7 +4,7 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
-The last completed run passed 64 host firmware tests, 60 Flutter tests and four standalone Kotlin checks. Two additional [adaptive polling tests](BattMonFirmware/test/test_battery_settings/test_monitor_sleep.h) compiled but have not run. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. USB confirmed [individual wakes from D0, D1 and D2](#individual-button-wakes-on-2026-12-21). Physical sensor accuracy and power consumption remain open.
+The latest firmware run passed 71 host tests, including the [adaptive polling tests](BattMonFirmware/test/test_battery_settings/test_monitor_sleep.h). Earlier checks passed 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. USB confirmed [individual wakes from D0, D1 and D2](#individual-button-wakes-on-2026-12-21). Physical sensor accuracy and power consumption remain open.
 
 ## Calibration and battery settings follow-up
 
@@ -170,7 +170,7 @@ Peukert exponent. USB confirmed the saved Hall calibration was unchanged.
 The target is the [Adafruit ESP32-S3 Reverse TFT Feather](https://learn.adafruit.com/esp32-s3-reverse-tft-feather/pinouts). The [ESP-IDF sleep configuration](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/system/sleep_modes.html) uses the RTC timer, active-low EXT0 on GPIO0 and active-high EXT1 on GPIO1 and GPIO2. The internal [RTC oscillator](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/system/system_time.html) can drift. Compare actual poll spacing and elapsed charge against an independent reference.
 
 1. Use a current logger at the assembly input and an independent BLE scanner. Run on independent power with the PC USB data cable disconnected. Set a 5 s screen timeout and 30 s maximum poll time. Disconnect all phones and close pairing. Expect a low-current interval followed by recurring polls with the display dark and at least five seconds of advertising after each restart. Measure the controller and peripheral loads together.
-2. Set the maximum to 300 s, provide steady idle readings and check that intervals grow up to the cap across wakes. Measure the delay from one acquisition to the next, including boot time. The timer should use only the time left after advertising and shutdown. Apply a simulated sustained load and confirm 30 s polling resumes.
+2. Set the maximum to 300 s and provide steady idle readings. Verify 30 s measurement wakes on the current logger while advertising windows grow farther apart. Check that intervening idle wakes return to sleep without starting BLE or postponing the next report. Measure boot latency and average power, including checkpoint writes. Apply a sustained load and confirm that the next measurement restarts advertising and 30 s reports.
 3. From a detail page, let the board sleep. Wake with each button in separate cycles. Check for a fresh reading on the same page. Keep D2 held through wake and verify that only a new three-second press opens pairing. Check that an early wake never delays the original poll.
 4. Leave pairing open, then connect one and two phones. Verify continued polling with the LCD dark, including a connection begun near the end of advertising. Disconnect one phone and confirm the other keeps receiving reports. Disconnect both and confirm the reconnect window before sleep.
 5. Simulate a voltage excursion and a qualifying charge across several timer wakes. Verify warning persistence, delivery after reconnect and full-charge detection. Compare Ah under a known load across scheduled sleeps and check for no new gap. Remove power during sleep and verify that configuration and warnings return, charge shows a gap and detection starts a new window.
@@ -562,6 +562,22 @@ the load. The next two samples were −1.10 A at 13:57:54 and −0.07 A at
 display timeout. It showed 13.30 V, Idle and an estimated 96.6% with
 the existing gap flag. Use the shorter interval for intermittent loads.
 Even at 30 seconds a pulse can fall completely between samples.
+
+### Intermediate sample simulation
+
+The firmware change after this bench run separates 30-second measurements
+from adaptive reports. The host tests replayed an ideal 1 A load with
+no background current or profile correction. A two-minute pulse inside
+a five-minute report interval counted as 0.0333 Ah in both the net
+counter and the estimate. For a switch near the four-minute mark, the
+calculation counted 45 or 75 seconds of discharge by the end of the
+window, depending on which side of the sample the switch fell. The old
+two-endpoint calculation counted 150 seconds.
+
+The earlier USB power measurements predate this change. Additional
+measurement wakes can increase power use and flash writes when charge
+changes. Repeat the power and pulse tests on the Feather before drawing
+conclusions about the new firmware's battery life.
 
 ## Work to prioritize
 

@@ -21,6 +21,7 @@
 #include "BatteryEstimate.h"
 #include "BattMonBle.h"
 #include "Calibration.h"
+#include "ChargeIntegrator.h"
 #include "ChargeTime.h"
 #include "MonitorClock.h"
 #include "Pairings.h"
@@ -39,8 +40,6 @@ int64_t monitorTimeUs() {
 namespace {
 /// Minimum interval between net-charge checkpoint attempts in microseconds.
 constexpr int64_t checkpointIntervalUs = 5 * 60LL * 1000000;
-/// Divisor for converting integrated ampere-microseconds to amp-hours.
-constexpr double microsecondsPerHour = 3600.0 * 1000000.0;
 /// Milliseconds the debounced Pair button must stay pressed to open pairing.
 constexpr uint32_t pairHoldMs = 3000;
 /// ADS1115 input connected to the Hall current sensor output.
@@ -162,12 +161,8 @@ Measurements latest;
 BatteryEstimate estimate;
 
 /// Integrates measured net amp-hours and supplies valid intervals to the estimate.
-struct ChargeCounter {
-    double netAmpHours = 0.0;       ///< Signed Ah integrated without profile corrections.
+struct ChargeCounter : ChargeIntegrator {
     double savedAmpHours = 0.0;     ///< Last stored Ah total, used to avoid redundant writes.
-    bool gap = false;               ///< Whether the net total spans unmeasured time.
-    int64_t previousSampleUs = -1;  ///< Uptime in µs at the last poll, or −1 before the first.
-    float previousCurrent = NAN;    ///< Amps at the previous poll, or NaN when unavailable.
     int64_t nextCheckpointUs = 0;   ///< Earliest next write attempt in µs since boot.
 
     /// Restores the saved net total and flags the unmeasured time since saving.
@@ -187,21 +182,7 @@ struct ChargeCounter {
     /// @param now Monotonic sample timestamp including time asleep.
     /// @param missed True if a scheduled poll was missed.
     void sample(const Measurements& values, int64_t now, bool missed) {
-        const float current = values.current;  // Signed amps at the end of this interval.
-        // Microseconds between polls, zero until a previous sample exists.
-        const int64_t elapsedUs = previousSampleUs >= 0 ? now - previousSampleUs : 0;
-        // Both endpoints must be valid and close enough in time to integrate.
-        const bool continuous = elapsedUs > 0 && !missed;
-        const bool intervalValid = continuous && isfinite(current) && isfinite(previousCurrent);
-        if (intervalValid) {
-            netAmpHours += (previousCurrent + current) * 0.5 * elapsedUs / microsecondsPerHour;
-        } else if (elapsedUs > 0 || !isfinite(current)) {
-            gap = true;
-        }
-        estimate.sampleVoltage(values.voltage, continuous, now);
-        estimate.update(previousCurrent, current, elapsedUs, intervalValid, values.voltage, now);
-        previousSampleUs = now;
-        previousCurrent = current;
+        integrate(estimate, values.current, values.voltage, now, missed);
 
         if (now >= nextCheckpointUs && !checkpoint(now)) {
             Serial.println("Net Ah checkpoint failed");
@@ -234,7 +215,7 @@ struct SleepSnapshot {
 };
 static_assert(std::is_trivially_copyable<SleepSnapshot>::value, "RTC snapshot must be copyable");
 static_assert(RTC_CLK_CAL_FRACT == 19, "Check slow clock period units");
-constexpr uint32_t sleepFormat = 0x424d0002;
+constexpr uint32_t sleepFormat = 0x424d0003;
 RTC_DATA_ATTR uint8_t rtcImage[sizeof(SleepSnapshot)];
 RTC_DATA_ATTR uint32_t rtcChecksum;
 
@@ -274,7 +255,7 @@ bool resumeMonitor() {
     int64_t now;
     const uint64_t ticks = rtc_time_get();
     const int64_t uptime = esp_timer_get_time();
-    if (!saved.clock.resume(ticks, now) || saved.schedule.missed(now) ||
+    if (!saved.clock.resume(ticks, now) || saved.schedule.sampleMissed(now) ||
         saved.counter.previousSampleUs < 0 || saved.counter.previousSampleUs > saved.clock.entryUs ||
         saved.counter.netAmpHours != charge.savedAmpHours ||
         saved.calibration.zeroCounts != currentCalibration.zeroCounts ||
@@ -881,7 +862,9 @@ bool armButtons() {
            esp_sleep_enable_ext1_wakeup((1ULL << 1) | (1ULL << 2), ESP_EXT1_WAKEUP_ANY_HIGH) == ESP_OK;
 }
 
-void sleepBetweenPolls() {
+// A quiet timer check can return directly to sleep before starting BLE.
+// Both paths retain the same checkpoint, USB, button and RTC safeguards.
+void sleepBetweenPolls(bool radioStarted) {
     static int64_t retryAtUs = 0;
     const int64_t now = monitorTimeUs();
     // TinyUSB stays ready on a configured, active host even with COM closed.
@@ -892,7 +875,8 @@ void sleepBetweenPolls() {
     // Avoid dismantling Bluetooth for a fraction of a second.
     constexpr int64_t minimumSleepUs = 1000000;
     if (now < usbAwakeUntilUs || now < retryAtUs ||
-        polls.remainingUs(now) < minimumSleepUs || !battmonBle::canSleep()) return;
+        polls.sampleRemainingUs(now) < minimumSleepUs ||
+        (radioStarted && !battmonBle::canSleep())) return;
     retryAtUs = now + 5000000;
     SleepSnapshot saved{};
     saved.clock.periodQ19 = esp_clk_slowclk_cal_get();
@@ -901,15 +885,15 @@ void sleepBetweenPolls() {
         Serial.println("Sleep preparation failed. Staying awake.");
         return;
     }
-    if (!battmonBle::pauseForSleep()) return;
-    const int64_t remaining = polls.remainingUs(monitorTimeUs());
+    if (radioStarted && !battmonBle::pauseForSleep()) return;
+    const int64_t remaining = polls.sampleRemainingUs(monitorTimeUs());
     // A host can finish enumerating while we checkpoint and pause advertising.
     if (tud_ready() || !buttonsIdle() || remaining < minimumSleepUs ||
         esp_sleep_enable_timer_wakeup(remaining) != ESP_OK) {
-        battmonBle::cancelSleep();
+        if (radioStarted) battmonBle::cancelSleep();
         return;
     }
-    if (!battmonBle::shutdownForSleep()) return;
+    if (radioStarted && !battmonBle::shutdownForSleep()) return;
 
     // Radio is off. From here, the only exit is a timer or button wake.
     digitalWrite(TFT_I2C_POWER, LOW);
@@ -922,9 +906,28 @@ void sleepBetweenPolls() {
     memcpy(rtcImage, &saved, sizeof(saved));
     rtcChecksum = esp_rom_crc32_le(sleepFormat, rtcImage, sizeof(rtcImage));
     // Deduct shutdown latency from the timer armed above.
-    const int64_t left = polls.remainingUs(monitorTimeUs());
+    const int64_t left = polls.sampleRemainingUs(monitorTimeUs());
     esp_sleep_enable_timer_wakeup(left > 0 ? left : 1);
     esp_deep_sleep_start();
+}
+
+PollSchedule::ReportPlan measure(int64_t now, bool settingsChanged, bool buttonWake) {
+    const bool scheduled = polls.sampleRemainingUs(now) == 0;
+    latest = sampleMeasurements();
+    charge.sample(latest, now, polls.sampleMissed(now));
+    const auto plan = polls.afterSample(now, latest.current,
+        !isfinite(latest.voltage) || estimate.needsFastPoll(),
+        estimate.timing().maxPollSeconds, settingsChanged, buttonWake);
+    if (scheduled) {
+        printSampleTime(Serial, now);
+        printMeasurements(Serial, latest);
+        printNetCharge(Serial);
+        printEstimate(Serial);
+        printRuntime(Serial);
+        Serial.printf("Poll interval: %u s, display timeout: %u s\n",
+                      plan.seconds, estimate.timing().displaySeconds);
+    }
+    return plan;
 }
 }  // namespace
 
@@ -969,10 +972,7 @@ void setup() {
     charge.restore();
     estimate.restore(esp_random());
 
-    if (deepWake && resumeMonitor()) {
-        // Refresh on an early button wake without postponing the regular poll.
-        refreshOnWake = displayAwake;
-    }
+    const bool restored = deepWake && resumeMonitor();
     rtcChecksum = 0;
 
     pinMode(TFT_I2C_POWER, OUTPUT);
@@ -983,7 +983,19 @@ void setup() {
 
     busReady = Wire.begin(SDA, SCL, 100000);
     Wire.setTimeOut(20);
+    const int64_t now = monitorTimeUs();
+    const bool check = restored && !displayAwake && !polls.due(now) &&
+                       polls.sampleRemainingUs(now) == 0;
+    PollSchedule::ReportPlan plan{};
+    if (check) {
+        plan = measure(now, false, false);
+        if (!plan.publish) sleepBetweenPolls(false);
+    }
     battmonBle::begin(estimate);
+    // Every BLE startup needs a first report, including when a quiet
+    // check could not sleep. Reuse its sample instead of counting it twice.
+    if (check) publishReport(plan.seconds);
+    else refreshOnWake = restored;
     Serial.printf("Bluetooth: %s\n", battmonBle::identifier());
     lastActivityMs = millis();
 }
@@ -996,28 +1008,13 @@ void loop() {
     const bool settingsChanged = handleSerial() || battmonBle::processRequests(estimate, measureRestedPercent);
 
     const int64_t now = monitorTimeUs();
-    const bool sampleDue = polls.due(now);
-    const bool sampleNow = sampleDue || settingsChanged || refreshOnWake;
+    const bool sampleNow = !polls.sampleRemainingUs(now) || settingsChanged || refreshOnWake;
     if (sampleNow) {
+        const auto plan = measure(now, settingsChanged, refreshOnWake);
         refreshOnWake = false;
-        // A new estimate needs a current baseline before the next regular poll.
-        latest = sampleMeasurements();
-        charge.sample(latest, now, polls.missed(now));
-        const uint16_t pollSeconds = polls.schedule(now, latest.current,
-            !isfinite(latest.voltage) || estimate.needsFastPoll(),
-            estimate.timing().maxPollSeconds, settingsChanged);
-        if (sampleDue) {
-            printSampleTime(Serial, now);
-            printMeasurements(Serial, latest);
-            printNetCharge(Serial);
-            printEstimate(Serial);
-            printRuntime(Serial);
-            Serial.printf("Poll interval: %u s, display timeout: %u s\n",
-                          pollSeconds, estimate.timing().displaySeconds);
-        }
-        publishReport(pollSeconds);
+        if (plan.publish) publishReport(plan.seconds);
     }
     updateDisplay(millis(), sampleNow);
-    sleepBetweenPolls();
+    sleepBetweenPolls(true);
     delay(2);
 }
