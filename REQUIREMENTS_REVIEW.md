@@ -1,6 +1,6 @@
 # BattMon requirements review
 
-Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the bench results through 2026-12-26. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
+Reviewed the working tree on 2026-12-18, including uncommitted files, against [the software requirements](SOFTWARE_REQUIREMENTS.md). Updated the bench results through 2026-12-29. The specification groups BM-007 with BM-015 and BM-009 with BM-010. Each ID appears separately below.
 
 **Present** means the code path exists. **Partial** identifies missing behavior or an unresolved implementation question. **Missing** means no implementation was found. **Bench** requires physical measurements to assess. None of these ratings certifies hardware performance.
 
@@ -499,10 +499,74 @@ the 30-second maximum and the S25 Ultra confirmed it. The display timeout
 remained at 60 seconds. Both dashboards matched USB at 13.38 V, −0.16 A
 and 50.5% charge. The pre-existing gap indicator remained visible.
 
+### Net amp-hours under load on 2026-12-29
+
+The battery was fully charged before the test. With JP1 open, the PC
+powered the Feather and logged the raw USB net counter. The charger
+was off. The independent ammeter measured the switched 12 Ω load
+alone, in 0.1 A increments. The Feather measured the whole Hall path.
+We used differences in the signed net counter within one boot. The
+estimate continued tracking with its existing gap flag. Calibration
+was unchanged.
+
+At 30-second polling, 21 consecutive loaded samples from 13:17:24 to
+13:27:24 covered ten minutes. Voltage fell from 13.43 to 13.24 V.
+The net counter fell from +11.809 to +11.628 Ah, giving **0.181 Ah**
+of discharge. Trapezoidal integration of the printed current samples
+gave 0.1811 Ah. This checks the arithmetic using the same sensor.
+
+Two-minute unloaded windows before and after the run averaged 0.043 A
+and 0.030 A of indicated discharge. Subtracting their mean as a constant
+background gives **about 0.175 Ah** for the load. This adjustment includes
+any idle sensor offset. The meter showed 1.0 A at all three checks,
+equivalent to about 0.167 Ah if steady. The difference corresponds to
+about 0.05 A, half a meter display step. The reference cannot resolve
+a calibration error of this size.
+
+With the same 30-second polling, we switched the load on twice for
+two minutes each. For each pulse the Feather logged four loaded readings
+between unloaded samples. The load meter still showed 1.0 A.
+
+| Sample window including both transitions | Net counter (Ah) | Discharge (Ah) |
+| --- | ---: | ---: |
+| 13:31:24 to 13:33:54 | +11.612 → +11.576 | 0.036 |
+| 13:35:54 to 13:38:24 | +11.576 → +11.540 | 0.036 |
+
+From 13:31:24 to 13:38:24 the raw counter fell by 0.072 Ah. Using the
+same background estimate over all seven minutes gives about 0.068 Ah
+for the two pulses, compared with about 0.067 Ah from the nominal four
+minutes at 1.0 A. The USB timestamps identify sample times. Exact switch
+times were not logged.
+
+We then raised the maximum poll interval to 300 seconds using **Keep
+current**. USB logging kept the controller awake, allowing a direct
+test of the polling schedule without deep sleep. The interval advanced
+through 60, 120 and 240 seconds before reaching 300 seconds at 13:47:24.
+
+| Five-minute window | Load during window | Hall readings at endpoints | Net counter (Ah) | Total discharge | Load meter × time |
+| --- | --- | --- | --- | ---: | ---: |
+| 13:47:24 to 13:52:24 | Two minutes entirely between polls | 0.00 → −0.04 A | +11.536 → +11.535 | 0.001 Ah | ≈0.033 Ah |
+| 13:52:24 to 13:57:24 | Final minute only | −0.04 → −1.04 A | +11.535 → +11.490 | 0.045 Ah | ≈0.017 Ah |
+
+The first pulse was invisible at both endpoints. The small change in
+the net counter is consistent with idle readings. For the second test,
+the load ran from 13:56:24 to 13:58:00. Averaging the two endpoints
+assigned 0.54 A of discharge to the full five minutes. Subtracting
+the initial 0.04 A as background gives about **0.042 Ah** for the
+load, roughly **2.5 times** the one-minute reference. The remaining
+36 seconds of load fall outside that comparison.
+
+The Feather immediately returned to 30-second polling when it detected
+the load. The next two samples were −1.10 A at 13:57:54 and −0.07 A at
+13:58:24. The S9+ confirmed the restored 30-second maximum and 60-second
+display timeout. It showed 13.30 V, Idle and an estimated 96.6% with
+the existing gap flag. Use the shorter interval for intermittent loads.
+Even at 30 seconds a pulse can fall completely between samples.
+
 ## Work to prioritize
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
-2. **Complete the deep-sleep checks.** Measure current draw and advertising duration. Compare net amp-hours with a reference under changing loads at longer polling intervals.
+2. **Complete the deep-sleep checks.** Measure current draw and advertising duration. Repeat the [changing-load checks](#net-amp-hours-under-load-on-2026-12-29) during actual deep sleep with an independent integrating meter on the full battery path.
 3. **Verify calibration and battery overrides.** Run the reference checks and migration checks above.
 4. **Check radio power.** Measure radio activity between events with the battery settings form open on one and two phones.
 
@@ -664,7 +728,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-005 | Present | ChargeDirection.h uses inclusive ±0.20 A boundaries. Net charge integration retains idle current. Tests cover symmetry and idle loads. |
 | BM-006 | Present | [Sampled charge and discharge](#keep-current-and-charge-tracking-on-2026-12-22) matched calculated changes within display rounding. Compare against reference charge cycles for each profile. |
 | BM-007 | Present | hoursToReserve uses charge above reserve and a smoothed discharge rate. Both phones and USB showed 02:01 under load. Validate under changing loads. |
-| BM-008 | Present | The [adaptive polling check](#adaptive-polling-on-2026-12-21) verified extension from 30 to 300 seconds, recovery after idle current drift and return to 30 seconds on a sustained load. Check burst-load error. |
+| BM-008 | Present | The [adaptive polling check](#adaptive-polling-on-2026-12-21) verified extension from 30 to 300 seconds and return to 30 seconds on a sustained load. The [changing-load test](#net-amp-hours-under-load-on-2026-12-29) demonstrated a missed pulse and excess discharge counted after a late switch-on. |
 | BM-009 | Present | BatteryEstimate.h profiles and battery_settings.dart offer flooded, AGM and LiFePO₄. Confirm suitable defaults for the installed bank. |
 | BM-010 | Present | Battery settings show the capacity rating basis and allow overrides for capacity, reserve, charge efficiency and Peukert exponent. Verify defaults, custom presets and readback on a second phone. |
 | BM-011 | Partial | BattMonBle.cpp supports two connections and 500–750 ms advertising. main.dart marks stale reports. Confirm concurrent delivery and radio sleep between events. |
@@ -683,6 +747,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Both phones and USB showed 00:37 at +9.36 A. Check the LCD during sustained charging. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. BattMonBluetooth.kt checks for outdated services on paired phones. Both phones displayed the stored name and factory ID. Flutter tests cover remote rename and reset. Verify live changes, lists and notifications after restart on hardware. |
+| BM-027 | Missing | [BLE firmware updates](SOFTWARE_REQUIREMENTS.md#firmware-updates-planned) are deferred. The current build has two OTA application slots and OTA metadata. The APK update flow, Feather receiver, signature verification and rollback checks remain future work. |
 
 ## Verification follow-up
 
