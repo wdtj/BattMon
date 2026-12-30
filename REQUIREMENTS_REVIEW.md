@@ -574,10 +574,10 @@ calculation counted 45 or 75 seconds of discharge by the end of the
 window, depending on which side of the sample the switch fell. The old
 two-endpoint calculation counted 150 seconds.
 
-The earlier USB power measurements predate this change. Additional
-measurement wakes can increase power use and flash writes when charge
-changes. Repeat the power and pulse tests on the Feather before drawing
-conclusions about the new firmware's battery life.
+The December 26 and 28 USB power measurements predate this change.
+Additional measurement wakes can increase power use and flash writes
+when charge changes. The following tests cover pulse detection on PC
+USB and average idle power on a wall adapter.
 
 ### Two-minute load with intermediate measurements on 2026-12-29
 
@@ -604,14 +604,39 @@ The counter fell by 0.036 Ah over the 150 seconds bracketed by unloaded
 samples. Using their mean of 0.055 A as background gives about
 **0.034 Ah** for the load, close to the meter-based estimate of 0.033 Ah
 for 120 seconds. The 0.1 A meter step and 0.001 Ah counter resolution
-limit the comparison. This confirms pulse detection with USB attached.
-Deep-sleep behavior and the power cost of intermediate wakes still
-need bench verification.
+limit the comparison. This confirms pulse detection with PC USB attached.
+Pulse detection during deep sleep still needs bench verification.
 
 Across the full 18:04:20 to 18:09:20 window, USB logged 11 measurements
 at 30-second spacing. Total discharge including background was 0.038 Ah
 (+12.074 to +12.036 Ah). After the test, we used **Keep current** and
 verified the 30-second maximum and 60-second display timeout on the S9+.
+
+### Idle USB power with intermediate measurements on 2026-12-29
+
+Firmware `9b256f4` samples every 30 seconds. We set the maximum report
+interval to 300 seconds and confirmed the Feather reached it before
+closing both apps. A wall adapter powered the Feather through the USB
+meter with JP1 open. The monitored battery stayed connected with its
+charger and the 12 Ω load off.
+
+From about 18:27 to 19:28 local time, the meter rose from 0.079 to
+0.109 Wh. That gives **about 30 mW** average for the Feather USB supply
+alone (0.030 Wh over approximately 61 minutes). Times are based on
+when the readings were reported. The PC received 16 distinct Bluetooth
+advertising bursts, some less than five minutes apart. The 300-second
+setting was a maximum. The radio log cannot establish the number of
+measurement wakes.
+
+Average USB power was about **72% lower** than the earlier four-minute
+test at fixed 30-second polling (105 mW). The previous adaptive run
+averaged 28 mW. A single meter step in that run represented about 7 mW,
+so the difference is too small to isolate the cost of intermediate wakes.
+
+After reconnecting, the S25 Ultra reported a 300-second interval.
+We selected **Keep current**, restored the 30-second maximum and read
+back that setting and the 60-second display timeout. Both phones showed
+13.33 V, Idle and 99.4% with the existing measurement gap.
 
 ## Work to prioritize
 
