@@ -579,6 +579,40 @@ measurement wakes can increase power use and flash writes when charge
 changes. Repeat the power and pulse tests on the Feather before drawing
 conclusions about the new firmware's battery life.
 
+### Two-minute load with intermediate measurements on 2026-12-29
+
+With firmware `9b256f4`, the Feather reached a 300-second report
+interval at 18:04:20. Both phones showed that interval. USB logging
+kept the Feather awake. The battery charger was off, and the independent
+meter showed 1.0 A through the 12 Ω load during a timed two-minute pulse.
+
+| USB time | Current (A) | Net counter (Ah) | Report interval (s) |
+| --- | ---: | ---: | ---: |
+| 18:05:20 | −0.07 | +12.073 | 300 |
+| 18:05:50 | −1.07 | +12.068 | 30 |
+| 18:06:20 | −1.10 | +12.059 | 30 |
+| 18:06:50 | −1.10 | +12.050 | 30 |
+| 18:07:20 | −1.07 | +12.041 | 30 |
+| 18:07:50 | −0.04 | +12.037 | 30 |
+
+The first loaded measurement triggered an early report. The S9+ and
+S25 Ultra both showed 13.33 V, −1.07 A and Discharging. Both later
+showed 13.34 V, −0.04 A and Idle. The pulse ended before the original
+18:09:20 report deadline.
+
+The counter fell by 0.036 Ah over the 150 seconds bracketed by unloaded
+samples. Using their mean of 0.055 A as background gives about
+**0.034 Ah** for the load, close to the meter-based estimate of 0.033 Ah
+for 120 seconds. The 0.1 A meter step and 0.001 Ah counter resolution
+limit the comparison. This confirms pulse detection with USB attached.
+Deep-sleep behavior and the power cost of intermediate wakes still
+need bench verification.
+
+Across the full 18:04:20 to 18:09:20 window, USB logged 11 measurements
+at 30-second spacing. Total discharge including background was 0.038 Ah
+(+12.074 to +12.036 Ah). After the test, we used **Keep current** and
+verified the 30-second maximum and 60-second display timeout on the S9+.
+
 ## Work to prioritize
 
 1. **Bench-test battery initialization.** Follow the checks above on a Feather and paired phone.
