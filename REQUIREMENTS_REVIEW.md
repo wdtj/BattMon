@@ -348,6 +348,39 @@ voltage warning. We used **Keep current** and reopened the settings to
 verify the restored 30-second maximum and 60-second display timeout.
 The existing gap in the charge estimate remained visible.
 
+### Assembly input current on December 30 and 31, 2026
+
+For BM-000, the operator recorded assembly current with an Amprobe
+37XR-A. The plan called for USB disconnected, a 30 s maximum polling
+interval and 10 minutes per run. The table uses the planned LCD and
+phone states. The operator confirmed phone counts for Tests 2–3,
+charger operation for Tests 1–3 and 14.7 V for Tests 1–3 and 5.
+Calculations assume 14.7 V for Tests 4 and 6.
+
+| Test | LCD | Phones | Min (mA) | Max (mA) | Avg (mA) | Avg (mW) | Wh/day | Ah/day | Ah/30 days |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | 0 | 9.16 | 70.44 | 10.55 | 155 | 3.72 | 0.253 | 7.60 |
+| 2 | Off | 1 | 50.73 | 61.06 | 56.45 | 830 | 19.92 | 1.355 | 40.64 |
+| 3 | Off | 2 | 55.03 | 61.36 | 56.65 | 833 | 19.99 | 1.360 | 40.79 |
+| 4 | On | 2 | 65.87 | 76.44 | 67.8 | 997 | 23.92 | 1.627 | 48.82 |
+| 5 | On | 1 | 65.30 | 76.54 | 67.1 | 986 | 23.67 | 1.610 | 48.31 |
+| 6 | On | 0 | 66.10 | 76.92 | 67.6 | 994 | 23.85 | 1.622 | 48.67 |
+
+Test 2 averaged 45.90 mA more than Test 1. Test 3 averaged only
+0.20 mA (0.35%) more than Test 2. Repeat runs would help distinguish
+that small difference from measurement variation. Test 4 averaged
+11.15 mA (19.7%) more than Test 3. With one phone, Test 5 averaged
+10.65 mA (18.9%) more than Test 2. With the LCD on, all three
+averages fell within 0.7 mA of each other. With no phones, the
+57.05 mA difference between Tests 6 and 1 includes the effect of
+keeping the controller awake as well as powering the display.
+
+The estimates assume the recorded average persists around the clock.
+With the charger on, these figures describe monitor
+consumption and do not establish net battery discharge.
+The meter samples current and may miss short peaks. Repeat this
+baseline to check consistency before setting a current budget.
+
 ### Checking automatic reconnection at timer wake
 
 1. With a 30-second polling interval, let the display time out. Record the
@@ -795,7 +828,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 
 | ID | Status | Evidence and remaining check |
 | --- | --- | --- |
-| BM-000 | Bench | [USB meter readings](#feather-usb-power-measurements-on-2026-12-26) cover the Feather input with and without sleep. Measure whole-assembly battery input over full cycles for both display states and zero, one and two phones. Set a current budget. |
+| BM-000 | Bench | [USB meter readings](#feather-usb-power-measurements-on-2026-12-26) cover the Feather alone. [Six assembly runs](#assembly-input-current-on-december-30-and-31-2026) cover both display states with zero, one and two phones. Confirm conditions, repeat the idle baseline and set a current budget. |
 | BM-001 | Present | main.cpp sampleMeasurements reads A1 using the 16× ratio in [BattMonAdc.h](Common/BattMonAdc.h). Compare against a meter over the specified range. |
 | BM-002 | Present | A0 counts are subtracted from calibrated zero and divided by gain. Verify both signs, range and conductor routing. |
 | BM-003 | Present | [USB calibration](#hall-sensor-calibration-and-verification-on-2026-12-22) saved a verified zero and a −1.081 A reference together. The calibration survived a restart. Check charging current and A1 voltage against a meter. |
