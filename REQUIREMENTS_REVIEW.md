@@ -381,6 +381,71 @@ consumption and do not establish net battery discharge.
 The meter samples current and may miss short peaks. Repeat this
 baseline to check consistency before setting a current budget.
 
+### Adaptive assembly current on January 1, 2027
+
+Test 7 targeted a 300 s maximum BLE reporting interval with 30 s
+battery measurements, LCD asleep and no phones connected. The plan
+allowed 30 minutes to settle and 30 minutes to record. The operator
+confirmed 14.7 V with the charger on for both Tests 1 and 7. Actual
+timing and BLE reporting intervals remain unconfirmed.
+
+| Test | Maximum interval | Min (mA) | Max (mA) | Avg (mA) | Ah/day | Ah/30 days |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30 s | 9.16 | 70.44 | 10.55 | 0.253 | 7.60 |
+| 7 | 300 s | 10.00 | 64.25 | 10.51 | 0.252 | 7.57 |
+
+Average input power was approximately 155.1 mW in Test 1 and
+154.5 mW in Test 7. Average current fell by 0.04 mA (0.38%) while
+the minimum rose by 0.84 mA. These two runs alone cannot establish
+a repeatable saving.
+Repeat the 30 s baseline at the same voltage and charger state as
+Test 7 and check actual advertising intervals with a BLE scanner.
+
+### AD2 idle baseline on January 1, 2027
+
+With the LCD off and 30 s polling, the [one-phone capture](BattMon-dark-30s.svg)
+averaged 58.96 mA over 96 s. After both phones disconnected, the
+[idle capture](BattMon-idle-30s.svg) showed three wakes at 6.79, 37.58
+and 68.38 s. The two complete cycles averaged 20.17 and 20.15 mA.
+Their combined average of 20.16 mA projects to 0.484 Ah/day or
+14.52 Ah per 30 days if this pattern continues.
+
+Each cycle spent 5.76 s above 35 mA using 10 ms averages. Those
+intervals accounted for 53% of charge. The AD2 sampled at 2 kHz.
+We subtracted 1.34 mV for zero offset and assumed a nominal 1 Ω
+shunt (5% tolerance). Input voltage was unrecorded for this battery-only
+test. Use this baseline for a matched adaptive run. The earlier
+Amprobe idle readings at 14.7 V are unverified as full-cycle averages.
+
+### AD2 adaptive polling on January 1, 2027
+
+With the maximum set to 300 s, display timeout at 5 s and both phones
+disconnected, the [21-minute capture](BattMon-adaptive-300s.svg)
+averaged 13.52 mA including the ramp and partial cycles. The AD2
+recorded 2,520,000 samples without reported loss or corruption using
+the same shunt and correction as the 30 s baseline.
+
+| Time between long wakes (s) | Short wakes | Average current (mA) |
+| ---: | ---: | ---: |
+| 30.80 | 0 | 20.20 |
+| 60.78 | 1 | 16.18 |
+| 120.72 | 3 | 14.18 |
+| 240.62 | 7 | 13.15 |
+| 300.62 | 9 | 12.97 |
+| 300.58 | 9 | 12.98 |
+
+Intervals run from the start of one long wake to the next. We used
+10 ms averages above 20 mA to locate wakes, grouped gaps under 1 s
+and classified wakes longer than 3 s as long. All samples between
+boundaries contribute to the mean. The trace shows current only.
+It cannot confirm BLE packet delivery or battery measurement values.
+
+The two complete five-minute cycles averaged 12.97 mA, 35.7% below
+the fixed 30 s baseline of 20.16 mA. Sustained idle at this interval
+projects to 0.311 Ah/day or 9.34 Ah per 30 days, saving 5.18 Ah per
+30 days. Input voltage was unrecorded. Absolute currents depend on
+the 5% shunt tolerance. Check phone reconnection at long intervals.
+
 ### Checking automatic reconnection at timer wake
 
 1. With a 30-second polling interval, let the display time out. Record the
@@ -828,7 +893,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 
 | ID | Status | Evidence and remaining check |
 | --- | --- | --- |
-| BM-000 | Bench | [USB meter readings](#feather-usb-power-measurements-on-2026-12-26) cover the Feather alone. [Six assembly runs](#assembly-input-current-on-december-30-and-31-2026) cover both display states with zero, one and two phones. Confirm conditions, repeat the idle baseline and set a current budget. |
+| BM-000 | Bench | [USB meter readings](#feather-usb-power-measurements-on-2026-12-26) cover the Feather alone. [Six assembly runs](#assembly-input-current-on-december-30-and-31-2026) cover both display states with zero, one and two phones. Confirm [adaptive test conditions](#adaptive-assembly-current-on-january-1-2027), repeat the idle baseline and set a current budget. |
 | BM-001 | Present | main.cpp sampleMeasurements reads A1 using the 16× ratio in [BattMonAdc.h](Common/BattMonAdc.h). Compare against a meter over the specified range. |
 | BM-002 | Present | A0 counts are subtracted from calibrated zero and divided by gain. Verify both signs, range and conductor routing. |
 | BM-003 | Present | [USB calibration](#hall-sensor-calibration-and-verification-on-2026-12-22) saved a verified zero and a −1.081 A reference together. The calibration survived a restart. Check charging current and A1 voltage against a meter. |
