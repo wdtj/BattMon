@@ -84,7 +84,19 @@ void test_recovery_timeout_or_home_cancels_even_across_clock_rollover() {
     }
 }
 
+void test_five_devices_each_see_their_own_directory_index() {
+    Directory list;
+    list.update(phones, 5, 42, false);
+    uint8_t packet[Directory::maxBytes]{};
+    for (size_t i = 0; i < 5; ++i) {
+        TEST_ASSERT_EQUAL(22, list.encode(phones[i].bytes, packet));
+        TEST_ASSERT_EQUAL_UINT8(5, packet[1]);
+        TEST_ASSERT_EQUAL_UINT8(i, packet[6]);
+    }
+}
+
 void runPairingTests() {
+    RUN_TEST(test_five_devices_each_see_their_own_directory_index);
     RUN_TEST(test_directory_requires_known_caller_and_current_revision);
     RUN_TEST(test_ambiguous_codes_block_remote_management);
     RUN_TEST(test_recovery_needs_hold_release_and_separate_confirmation);

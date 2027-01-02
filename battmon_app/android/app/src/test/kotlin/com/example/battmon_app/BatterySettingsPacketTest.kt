@@ -1,8 +1,7 @@
 package com.example.battmon_app
 
 /** Model a launch just after advertising stops, with a one-second gap between attempts. */
-private fun checkSleepRetries(status: Int, timeoutSeconds: Int, expectedStart: Int) {
-    val wakeSeconds = 25
+private fun checkSleepRetries(status: Int, timeoutSeconds: Int, expectedStart: Int, wakeSeconds: Int = 25) {
     var attempt = ConnectionAttempt()
     var start = 0
     while (start + timeoutSeconds < wakeSeconds) {
@@ -11,6 +10,7 @@ private fun checkSleepRetries(status: Int, timeoutSeconds: Int, expectedStart: I
         start += timeoutSeconds + 1
     }
     check(start == expectedStart && start <= wakeSeconds)
+    check((wakeSeconds + 15) * 1000L < ConnectionAttempt.timeoutMs(true))
 }
 
 fun main() {
@@ -60,7 +60,10 @@ fun main() {
     // Both timeout codes share one limit. Setup recovery can happen in either order.
     var waiting = initial
     var afterSetup = recovered
-    repeat(10) { index ->
+    check(ConnectionAttempt.timeoutMs(false) == 60_000L)
+    checkSleepRetries(133, timeoutSeconds = 5, expectedStart = 300, wakeSeconds = 301)
+    checkSleepRetries(147, timeoutSeconds = 10, expectedStart = 297, wakeSeconds = 301)
+    repeat(ConnectionAttempt.MAX_LINK_RETRIES) { index ->
         val status = if (index % 2 == 0) 133 else 147
         waiting = checkNotNull(waiting.afterLinkFailure(status))
         afterSetup = checkNotNull(afterSetup.afterLinkFailure(status))

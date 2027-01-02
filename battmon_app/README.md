@@ -1,5 +1,30 @@
 # BattMon for Android
 
+## Supported devices
+
+Use the same APK on the Samsung
+[Galaxy S7 active (SM-G891A)](https://www.samsung.com/us/business/support/owners/product/galaxy-s7-active-at-t/),
+Galaxy S9+,
+[Galaxy S21 5G](https://www.samsung.com/ae/business/smartphones/galaxy-s/galaxy-s21-5g-g991-sm-g991bzagmea/),
+Galaxy S25 Ultra and
+[Galaxy Tab A8 10.5](https://image-us.samsung.com/SamsungUS/samsungbusiness/pdfs/spec-sheet/Galaxy-Tab-A8-Series-Spec-Sheet.pdf).
+The tablet uses the same pairing, alert and settings controls as a phone.
+The **Paired phones** list includes tablets. With the updated Feather firmware,
+up to five devices can monitor the same module simultaneously. The
+bench test covers any two phones and the tablet together.
+Earlier firmware accepts only two connections.
+
+On wide screens the dashboard places voltage, current and power beside
+charge and runtime. Narrow windows and larger text can switch it back
+to one column. Physical S7 active, S21 and Tab A8 verification is pending.
+
+BattMon requires Android 7.0 (API 24) or later. Check the S7 active's
+Android version before installing. Its original Android 6.0.1 release
+cannot run this APK. Enable Location and grant location permission for
+Bluetooth scanning on Android 7 and 8.
+
+## Install and pair
+
 From this directory, run `flutter build apk --debug`. The debug APK is at
 `build/app/outputs/flutter-apk/app-debug.apk`. With an Android phone connected
 and USB debugging authorized, `flutter run` builds and installs it.
@@ -20,13 +45,13 @@ disconnect lasts until you tap **Connect** or relaunch the app. To switch to
 another monitor, disconnect first and select a paired monitor or use **Find
 BattMon** in Settings. When no pairing exists, setup stays on the main screen.
 
-**If a paired phone cannot reconnect**, press and release any Feather
-button, then tap **Connect**. A sleeping Feather advertises briefly at
-each scheduled poll. Starting with BattMon 1.0.4, a paired phone retries
-short Bluetooth timeouts while **Connecting…** for up to 60 seconds in
-total. Tap **Cancel** in Settings to stop. At long poll intervals a phone
-can still time out before the next wake. Pairing mode is unnecessary for
-an existing bond.
+**Reconnecting a paired phone** can take up to five minutes when the
+Feather is asleep. It advertises briefly at scheduled reports and can
+take intermediate readings with Bluetooth off. While **Connecting…**
+the phone retries short Bluetooth timeouts for up to 5 minutes 30 seconds
+in total. Press and release any Feather button to wake it sooner, or tap
+**Cancel** in Settings to stop. If the connection times out, wake the
+Feather and tap **Connect**. An existing bond needs no new pairing.
 
 The monitor displays battery voltage, signed current and power, charge
 direction, estimated charge, and time to full or to reserve. Readings are
@@ -62,6 +87,57 @@ of direction. It assumes the recent rate continues, so tapering near full
 charge or changes in battery loads can extend the time. A dash means the
 charge estimate or measurements are unavailable. **Full** means estimated
 charge has reached 100%. This display does not change full-charge detection.
+
+## Firmware Update
+
+The first OTA-capable Feather build must be installed by USB. Connect
+a paired device and open **Settings → Firmware Update**. Check the
+module and both build numbers. With the Feather powered and the phone
+nearby, tap **Update firmware**, then **Install update**. The update
+works offline. Keep the app open. You can cancel before verification.
+Monitoring pauses during restart. Only the initiating phone attempts
+automatic reconnection. Check the actual running build after restart.
+
+A phone must negotiate an ATT MTU of at least 112. Close local pairing
+mode before starting. Only one subscribed, bonded session owns a transfer.
+The Feather drops incomplete transfers after disconnection or 30 seconds
+without a packet. Retry from the beginning. A sleeping screen stays dark
+until a button press. If the new service is missing after USB setup, check
+the serial `firmware` command and reconnect to refresh the GATT cache.
+
+### Package a signed update on Windows
+
+Use a higher build number in the board marker in `BattMonFirmware/src/Ota.cpp`
+for each release. From the repository root, use the signing Windows account:
+
+```powershell
+pio run -d BattMonFirmware
+.\BattMonFirmware\tools\Sign-Firmware.ps1
+Set-Location battmon_app
+flutter build apk --debug
+Set-Location ..
+python BattMonFirmware/tools/verify_bundle.py --apk
+```
+
+The verifier requires Python's cryptography package. The generated
+`assets/feather.bmu` is ignored by Git. Fresh checkouts need a signed
+bundle before packaging an update. A build without it can still monitor.
+The private P-256 key is held by Windows CNG under the current user as
+`BattMon.Feather.OTA.P256`. Protect this Windows profile. Losing the key
+requires a USB installation of a new public key on every existing board.
+Use `-Provision` only for a new trust anchor. The script refuses to
+overwrite the existing public header.
+
+The protected a6 characteristic returns little-endian running and attempted
+build numbers and a busy byte. Opcode 1 carries a 108-byte manifest:
+BMS3, uint32 build and size, SHA-256 of the application, and a 64-byte
+P-256 signature (big-endian r and s) over the first 44 bytes using SHA-256.
+Opcode 2 carries a uint32 byte offset and sequential data. Opcode 3 verifies
+the inactive slot and selects it for restart. Opcode 4 cancels. The new
+build must reach BLE advertising or a connection with the alert journal
+saved and bonds synchronized within 30 seconds. On failure the trial
+resets for bootloader rollback. The serial `firmware` command reports the
+running slot. Keep USB recovery available.
 
 ## Manage paired phones
 
@@ -104,7 +180,7 @@ and pair again. The local operation cannot erase a phone's Android records.
 ## Background monitoring and missed alerts
 
 Update the app and Feather together. Pair each phone separately using the
-Feather's pairing button. Up to two phones can monitor at once. On Android,
+Feather's pairing button. Up to five devices can monitor at once. On Android,
 allow notifications when prompted. Open **Settings** in BattMon and tap
 **Alert notifications** to review Android notification settings.
 
@@ -161,7 +237,7 @@ pencil is missing on one phone, see
 ### Save and reuse a battery preset
 
 1. Open **Settings → Battery settings**. Edit the profile, capacity,
-   reserve, charge efficiency, Peukert exponent, detection limits, warnings and timing.
+   reserve, charge efficiency, Peukert exponent, detection limits and warnings. Applying a preset preserves the connected monitor's polling and display settings.
 2. Tap **Save as preset**, enter a name of up to 40 characters and tap
    **Save preset**. Reusing the same name asks before replacing it.
 3. Connect to any compatible module, open **Battery settings**, then tap
@@ -177,13 +253,13 @@ firmware. Presets with profile defaults remain usable on version 5 and 6
 monitors. Loading an older preset on a version 7 monitor fills in the
 defaults for the preset's profile. Review them before saving.
 
-### Edit settings from two phones
+### Edit settings from multiple devices
 
-Update both phones to BattMon 1.0.3 or newer before installing Feather
+Update all devices to BattMon 1.0.3 or newer before installing Feather
 firmware with version 8 battery settings. Earlier apps can still display
 readings but cannot edit the new settings.
 
-When one phone saves, the Feather sends a fresh report to both phones.
+When one phone saves, the Feather sends a fresh report to all connected devices.
 An open **Battery settings** form checks for changes on each report and
 when the app returns to the foreground. If the form is untouched, it
 updates automatically. Normal changes in the charge estimate leave the
@@ -197,7 +273,7 @@ fields before applying a preset because it can replace the other phone's
 changes.
 
 The Feather checks the settings revision before accepting each save, even
-when both phones save at once. Older firmware lacks this check. The app
+when multiple devices save at once. Older firmware lacks this check. The app
 rereads older settings before writing, but simultaneous saves can still
 overlap on those monitors.
 
@@ -283,9 +359,9 @@ full-charge synchronization or an explicit change of starting point.
 
 ### Polling and display
 
-Open **Settings → Battery settings → Polling and display** and save both
-values in whole seconds. The Feather stores them across restarts. Select
-**Keep current** to preserve the running estimate.
+After configuring the battery, open **Settings → Polling and display**
+and save both values in whole seconds. The Feather stores them across
+restarts. Saving preserves battery settings and the running charge estimate.
 
 - **Maximum poll interval** defaults to 30 seconds. Choose 30–300 seconds.
   At 30 the cadence stays fixed. With a higher limit, three consecutive
@@ -473,7 +549,7 @@ The version 1 read contains version and count (one byte each), a nonzero
 little-endian 32-bit revision, the caller's zero-based index (one byte)
 and one three-byte code per identity. Display codes in wire order as six
 hexadecimal digits. The current target supports up to 15 stored bonds and
-two simultaneous connections.
+five simultaneous connections.
 
 To remove one other phone, write version 1, the revision from the read
 and the three-byte target code, eight bytes in total. The Feather rejects
@@ -481,6 +557,21 @@ stale revisions, ambiguous codes and self-removal. It disconnects the target,
 uses the [ESP-IDF bond removal API](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32s3/api-reference/bluetooth/esp_gap_ble.html)
 and checks the saved directory and pending alerts before replying. Android
 reads the list back to verify removal. There is no Bluetooth clear-all command.
+
+### Three-device bench check
+
+1. Connect any two supported phones. Open a pairing window on the Feather
+   and pair the Tab A8. Check that each device lists all three identities
+   and correctly marks its own entry.
+2. Compare readings for three reports with all devices connected. Rotate
+   the tablet, then change the display timeout on it. Check that both
+   phones show the change and restore the original timeout.
+3. Disconnect the tablet. Trigger and clear a warning using simulated
+   input. Verify both phones receive it and the tablet receives one missed
+   warning when it reconnects. Check that neither phone loses its link.
+4. Disconnect one phone and reconnect it while the other two devices keep
+   monitoring. Repeat for the other phone. Check all three recover after
+   restarting the Feather.
 
 ### Two-phone bench check
 

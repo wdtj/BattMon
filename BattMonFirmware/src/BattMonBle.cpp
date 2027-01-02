@@ -3,6 +3,7 @@
  */
 
 #include "BattMonBle.h"
+#include "Ota.h"
 #include "BatteryEstimate.h"
 #include "SharedSettings.h"
 #include "AlertJournal.h"
@@ -25,6 +26,7 @@ constexpr char reportId[] = "6fc1c0a1-38de-4be4-bc17-c459c77d9960";  ///< Read a
 constexpr char settingsId[] = "6fc1c0a2-38de-4be4-bc17-c459c77d9960";  ///< Settings characteristic UUID.
 constexpr char alertsId[] = "6fc1c0a3-38de-4be4-bc17-c459c77d9960";
 constexpr char nameId[] = "6fc1c0a4-38de-4be4-bc17-c459c77d9960";
+constexpr char otaId[] = "6fc1c0a6-38de-4be4-bc17-c459c77d9960";
 constexpr char phonesId[] = "6fc1c0a5-38de-4be4-bc17-c459c77d9960";
 using Address = AlertJournal::Address;
 using Directory = PhoneDirectory<Address, AlertJournal::maxPeers>;
@@ -32,7 +34,10 @@ Directory directory;
 std::atomic<bool> reenrolled{false};
 std::atomic<bool> removing{false};
 ClearStatus localStatus = ClearStatus::Idle;
-constexpr size_t maxConnections = 2;
+constexpr size_t maxConnections = 5;
+static_assert(maxConnections <= CONFIG_BT_ACL_CONNECTIONS, "Increase the Bluetooth link capacity");
+static_assert(maxConnections + 1 <= CONFIG_BT_CTRL_BLE_MAX_ACT, "Reserve one BLE activity for advertising");
+static_assert(maxConnections <= AlertJournal::maxPeers, "Allow a bond for each connected device");
 constexpr int64_t secondUs = 1000000;  ///< Microseconds per second.
 constexpr int64_t reconnectWindowUs = 5 * secondUs;
 constexpr int64_t pauseTimeoutUs = 250000;
@@ -77,6 +82,8 @@ enum Attribute {
     NameValue,
     PhonesDeclaration,
     PhonesValue,
+    OtaDeclaration,
+    OtaValue,
     AttributeCount        ///< Number of entries expected from Bluedroid.
 };
 /// State of the report characteristic update.
@@ -119,6 +126,7 @@ uint8_t reportProperties = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_
 uint8_t serviceUuid[16]{};  ///< Binary service UUID in Bluetooth byte order.
 uint8_t reportUuid[16]{};   ///< Binary report UUID in Bluetooth byte order.
 uint8_t nameUuid[16]{};
+uint8_t otaUuid[16]{};
 uint8_t phonesUuid[16]{};
 uint8_t alertsUuid[16]{};
 uint8_t settingsUuid[16]{};  ///< Binary settings UUID in Bluetooth byte order.
@@ -165,6 +173,11 @@ const esp_gatts_attr_db_t attributes[] = {
     {{ESP_GATT_RSP_BY_APP}, {sizeof(phonesUuid), phonesUuid,
                             ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
                             Directory::maxBytes, 0, nullptr}},
+    {{ESP_GATT_AUTO_RSP}, {2, reinterpret_cast<uint8_t*>(&declarationUuid), ESP_GATT_PERM_READ,
+                          1, 1, &readWriteProperties}},
+    {{ESP_GATT_RSP_BY_APP}, {sizeof(otaUuid), otaUuid,
+                            ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
+                            ota::maxPacket, 0, nullptr}},
 };
 static_assert(sizeof(attributes) / sizeof(attributes[0]) == AttributeCount, "Invalid GATT table");
 
@@ -242,7 +255,7 @@ struct Request {
     Attribute attribute;
     uint16_t length;
     esp_bd_addr_t address;
-    uint8_t value[sizeof(SharedSettings)];
+    uint8_t value[ota::maxPacket];
     uint32_t session;
 };
 // Only the measurement loop owns this operation. GAP reports completion
@@ -261,7 +274,7 @@ Erase eraseState = Erase::Idle;
 Address erasing{};
 static_assert(ModuleName::maxPacket <= sizeof(SharedSettings) && alertProtocol::frameSize <= sizeof(SharedSettings), "Increase request buffer");
 
-// ATT transactions are serialized per connection, but two phones may read or
+// ATT transactions are serialized per connection, but multiple devices may read or
 // write concurrently. Move flash work out of the Bluedroid callback.
 struct RequestSlot {
     bool pending = false;
@@ -272,6 +285,7 @@ RequestSlot requests[maxConnections];  // Shared under stateLock.
 void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data, bool write) {
     const uint16_t handle = write ? data.write.handle : data.read.handle;
     const Attribute attribute = handle == handles[SettingsValue] ? SettingsValue :
+                                handle == handles[OtaValue] ? OtaValue :
                                 handle == handles[PhonesValue] ? PhonesValue :
                                 handle == handles[AlertsValue] ? AlertsValue : NameValue;
     if (handle != handles[attribute]) return;
@@ -279,7 +293,8 @@ void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data,
     const uint16_t connection = write ? data.write.conn_id : data.read.conn_id;
     const uint32_t transaction = write ? data.write.trans_id : data.read.trans_id;
     const uint16_t offset = write ? data.write.offset : data.read.offset;
-    const size_t maximum = attribute == AlertsValue ? alertProtocol::frameSize :
+    const size_t maximum = attribute == OtaValue ? ota::maxPacket :
+                           attribute == AlertsValue ? alertProtocol::frameSize :
                            attribute == PhonesValue ? (write ? Directory::commandBytes : Directory::maxBytes) :
                            attribute == NameValue ? ModuleName::maxPacket : sizeof(SharedSettings);
     const uint16_t length = write ? data.write.len : 0;
@@ -294,7 +309,7 @@ void queueRequest(esp_gatt_if_t interface, const esp_ble_gatts_cb_param_t& data,
     } else if (offset > maximum || (write && offset != 0)) {
         status = ESP_GATT_INVALID_OFFSET;
     } else if (write && (length > maximum || !length ||
-               (attribute != NameValue && attribute != SettingsValue && length != maximum))) {
+               (attribute != OtaValue && attribute != NameValue && attribute != SettingsValue && length != maximum))) {
         status = ESP_GATT_INVALID_ATTR_LEN;
     } else {
         Request request{interface, connection, transaction, offset, write, attribute, length, {}, {}, peer->session};
@@ -835,7 +850,7 @@ void begin(const BatteryEstimate& estimate) {
     // journal write, before the first new sample can clear that warning.
     bondsChanged = !refreshBonds();
     recordAlerts(estimate.lowChargeWarning(), estimate.voltageWarning());
-    BLEDevice::setMTU(64);  // Allow a complete v8 settings write in one request.
+    BLEDevice::setMTU(247);  // 244-byte update packets with ATT response.
     BLEDevice::setCustomGapHandler(handleGap);
 
     BLESecurity security;  ///< Pairing, passkey display, and key exchange configuration.
@@ -853,6 +868,8 @@ void begin(const BatteryEstimate& estimate) {
     BLEUUID report(reportId);      ///< Parsed UUID for the report characteristic.
     BLEUUID alerts(alertsId);
     BLEUUID name(nameId);
+    BLEUUID firmware(otaId);
+    memcpy(otaUuid, firmware.getNative()->uuid.uuid128, sizeof(otaUuid));
     BLEUUID phones(phonesId);
     BLEUUID settings(settingsId);  ///< Parsed UUID for the settings characteristic.
     memcpy(serviceUuid, service.getNative()->uuid.uuid128, sizeof(serviceUuid));
@@ -946,7 +963,7 @@ void update() {
 // The measurement loop owns pending reports and flash work. Only the
 // Bluedroid callbacks change link count or confirm advertising transitions.
 static bool readyForSleep(Advertising required) {
-    if (removing || reportDirty || attributeUpdate != AttributeUpdate::Idle || !alertsSaved ||
+    if (ota::busy() || removing || reportDirty || attributeUpdate != AttributeUpdate::Idle || !alertsSaved ||
         bondsChanged || retryBondsAt) return false;
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&stateLock);
@@ -1023,6 +1040,14 @@ bool shutdownForSleep() {
 }
 
 bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(uint8_t)) {
+    bool ownerConnected = false;
+    portENTER_CRITICAL(&stateLock);
+    for (const Peer& peer : peers) {
+        if (peer.id != noConnection && ota::ownedBy(peer.session)) ownerConnected = true;
+    }
+    const bool advertising = advertisingState == Advertising::Running || connected != 0;
+    portEXIT_CRITICAL(&stateLock);
+    ota::service(advertising && alertsSaved && !retryBondsAt && !bondsChanged, ownerConnected);
     if (removing) {
         serviceRemoval();
         return false;
@@ -1046,6 +1071,26 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
         }
         portEXIT_CRITICAL(&stateLock);
         if (!pending || !callerConnected(request)) continue;
+        if (request.attribute == OtaValue) {
+            if (retryBondsAt || !identityFor(request.address)) {
+                reply(request, ESP_GATT_INSUF_AUTHORIZATION);
+            } else if (!request.write) {
+                uint8_t info[9];
+                ota::status(info);
+                reply(request, ESP_GATT_OK, info, sizeof(info));
+            } else if (request.value[0] == 1 && (ota::busy() || pairingSeconds())) {
+                reply(request, ESP_GATT_BUSY);
+            } else {
+                const bool ok = (request.value[0] != 3 || alertsSaved) &&
+                                ota::write(request.session, request.value, request.length);
+                reply(request, ok ? ESP_GATT_OK : ESP_GATT_ERR_UNLIKELY);
+            }
+            return false;
+        }
+        if (ota::busy() && request.write && request.attribute != AlertsValue) {
+            reply(request, ESP_GATT_BUSY);
+            return false;
+        }
         if (request.attribute == PhonesValue) {
             servePhones(request);
             return false;
@@ -1099,7 +1144,7 @@ bool processRequests(BatteryEstimate& estimate, double (*measureRestedPercent)(u
 ClearStatus clearStatus() { return localStatus; }
 
 bool clearPairings() {
-    if (removing) return false;
+    if (ota::busy() || removing) return false;
     stopPairing();
     removal = {true, false, {}, {}, esp_timer_get_time() + 15 * secondUs, 0};
     localStatus = ClearStatus::Clearing;
@@ -1108,7 +1153,7 @@ bool clearPairings() {
 }
 
 void startPairing() {
-    if (removing) return;
+    if (ota::busy() || removing) return;
     /// Monotonic expiration time in microseconds for the new pairing window.
     const int64_t deadline = esp_timer_get_time() + pairingDurationUs;
     portENTER_CRITICAL(&stateLock);

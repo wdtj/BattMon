@@ -27,6 +27,9 @@ internal data class ConnectionAttempt(
 ) {
     companion object {
         const val GATT_ERROR = 133
+        // Cover a 300 s advertising interval plus wake and report setup.
+        fun timeoutMs(bonded: Boolean) = if (bonded) 330_000L else 60_000L
+        const val MAX_LINK_RETRIES = 60
         private const val GATT_CONNECTION_TIMEOUT = 147
     }
 
@@ -35,7 +38,7 @@ internal data class ConnectionAttempt(
     fun afterLinkFailure(status: Int): ConnectionAttempt? {
         if (status != GATT_ERROR && status != GATT_CONNECTION_TIMEOUT) return null
         // Also bound rapid failures when Android returns before its usual 5–10 s timeout.
-        return if (linkRetries < 10) copy(linkRetries = linkRetries + 1) else null
+        return if (linkRetries < MAX_LINK_RETRIES) copy(linkRetries = linkRetries + 1) else null
     }
 
     fun afterGattError() = if (retried) null else copy(retried = true)

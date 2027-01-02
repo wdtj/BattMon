@@ -72,6 +72,7 @@ internal class BattMonBluetooth(private val context: Context) :
         /** Per-bonded-phone pending warnings and acknowledgments. */
         val ALERTS = UUID.fromString("6fc1c0a3-38de-4be4-bc17-c459c77d9960")
         val NAME = UUID.fromString("6fc1c0a4-38de-4be4-bc17-c459c77d9960")
+        val FIRMWARE = UUID.fromString("6fc1c0a6-38de-4be4-bc17-c459c77d9960")
         val PHONES = UUID.fromString("6fc1c0a5-38de-4be4-bc17-c459c77d9960")
         const val NOTIFICATION_REQUEST = 502
 
@@ -149,6 +150,9 @@ internal class BattMonBluetooth(private val context: Context) :
     private var nameReadable = false
     private var renameTarget: String? = null
     private var phoneList: PairedPhones? = null
+    private var firmwareOp = false
+    private var finishingFirmware = false
+    private var restartExpected = false
     private var managingPhones = false
     private var removalTarget: String? = null
     private var alerts: BluetoothGattCharacteristic? = null
@@ -241,6 +245,22 @@ internal class BattMonBluetooth(private val context: Context) :
         // call holds Flutter's method and arguments. result completes that call exactly once.
         methods?.setMethodCallHandler { call, result ->
             when (call.method) {
+                "firmwareBundle" -> {
+                    val bundle = try {
+                        context.assets.open("feather.bmu").use { it.readBytes() }
+                    } catch (_: java.io.IOException) { null }
+                    result.success(bundle)
+                    return@setMethodCallHandler
+                }
+                "firmware" -> {
+                    val address = call.argument<String>("address")
+                    if (address == null || connection?.device?.address != address) {
+                        result.error("disconnected", "Reconnect to the selected monitor.", null)
+                    } else {
+                        requestSettings(result, call.argument<ByteArray>("packet"), firmware = true)
+                    }
+                    return@setMethodCallHandler
+                }
                 "refreshPaired" -> refreshPaired()
                 "notificationSettings" -> {
                     val intent = if (Build.VERSION.SDK_INT >= 26) {
@@ -640,7 +660,7 @@ internal class BattMonBluetooth(private val context: Context) :
             status("connecting")
             connection = device.connectGatt(context, false, gattCallbacks, BluetoothDevice.TRANSPORT_LE)
             if (connection == null) return fail("Could not start the Bluetooth connection.")
-            if (attempt.initial) handler.postDelayed(connectionTimeout, 60000)
+            if (attempt.initial) handler.postDelayed(connectionTimeout, ConnectionAttempt.timeoutMs(bonded))
             startMonitoring()
         } catch (_: SecurityException) {
             // Android denied access to the device or connection.
@@ -719,6 +739,7 @@ internal class BattMonBluetooth(private val context: Context) :
     }
 
     private fun releaseGatt() {
+        restartExpected = false
         // Remove the exact retry task (`it`) so a manual disconnect cannot reopen the link.
         pendingRetry?.let { handler.removeCallbacks(it) }
         pendingRetry = null
@@ -765,6 +786,10 @@ internal class BattMonBluetooth(private val context: Context) :
         override fun onConnectionStateChange(gatt: BluetoothGatt, result: Int, state: Int) {
             withConnection(gatt) {
                 if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                    if (restartExpected) {
+                        reconnect(gatt, ConnectionAttempt())
+                        return@withConnection
+                    }
                     pendingRefresh?.let {
                         // On the Galaxy S9+ this callback precedes the actual
                         // link teardown by about a second. Let it settle first.
@@ -784,7 +809,7 @@ internal class BattMonBluetooth(private val context: Context) :
                     }
                     state == BluetoothProfile.STATE_CONNECTED -> {
                         linkEstablished = true
-                        if (!gatt.requestMtu(64) && !gatt.discoverServices()) {
+                        if (!gatt.requestMtu(247) && !gatt.discoverServices()) {
                             fail("Could not discover the BattMon service.")
                         }
                     }
@@ -876,6 +901,14 @@ internal class BattMonBluetooth(private val context: Context) :
                 if (characteristic.uuid == ALERTS) {
                     // A failed ACK leaves the IDs pending. The next report fetches them again.
                     if (syncAction == SyncAction.ACK_ALERTS) finishSync()
+                    return@withConnection
+                }
+                if (characteristic.uuid == FIRMWARE) {
+                    if (!firmwareOp || settingsState != SettingsState.WRITING) return@withConnection
+                    restartExpected = finishingFirmware && result == BluetoothGatt.GATT_SUCCESS
+                    val reply = finishSettings() ?: return@withConnection
+                    if (result == BluetoothGatt.GATT_SUCCESS) reply.success(null)
+                    else reply.error("firmware_write", "Update refused (code $result). Check pairing mode and other transfers.", null)
                     return@withConnection
                 }
                 val naming = renameTarget != null
@@ -1072,7 +1105,7 @@ internal class BattMonBluetooth(private val context: Context) :
      */
     private fun requestSettings(
         reply: MethodChannel.Result, bytes: ByteArray?, rename: String? = null,
-        phones: Boolean = false, remove: String? = null
+        phones: Boolean = false, remove: String? = null, firmware: Boolean = false
     ) {
         // Client that must finish both operations of a write and its readback.
         val gatt = connection
@@ -1089,7 +1122,11 @@ internal class BattMonBluetooth(private val context: Context) :
             return reply.error("settings_mtu", "Bluetooth packet size is too small. Reconnect and try again.", null)
         }
         // Optional settings endpoint, absent on firmware that only publishes reports.
-        val characteristic = if (phones) {
+        val characteristic = if (firmware) {
+            gatt.getService(SERVICE)?.getCharacteristic(FIRMWARE) ?: return reply.error(
+                "firmware_unsupported", "No update service. Install OTA firmware by USB first. If already installed, refresh the Bluetooth pairing.", null
+            )
+        } else if (phones) {
             gatt.getService(SERVICE)?.getCharacteristic(PHONES) ?: return reply.error(
                 "phones_unsupported", "Phone management is unavailable. Check the Feather firmware and reconnect.", null
             )
@@ -1105,6 +1142,8 @@ internal class BattMonBluetooth(private val context: Context) :
             )
         }
         renameTarget = rename
+        firmwareOp = firmware
+        finishingFirmware = firmware && bytes?.size == 1 && bytes[0].toInt() == 3
         managingPhones = phones
         removalTarget = remove
         settingsReply = reply
@@ -1157,6 +1196,8 @@ internal class BattMonBluetooth(private val context: Context) :
     /** Enter [next] (normally READY) and detach the reply so each method completes at most once. */
     private fun finishSettings(next: SettingsState = SettingsState.READY): MethodChannel.Result? {
         handler.removeCallbacks(settingsTimeout)
+        firmwareOp = false
+        finishingFirmware = false
         settingsState = next
         renameTarget = null
         managingPhones = false
@@ -1183,6 +1224,14 @@ internal class BattMonBluetooth(private val context: Context) :
         // Snapshot the settings or report bytes before Android can reuse the characteristic.
         val reading = value?.copyOf()
         withConnection(gatt) {
+            if (characteristic.uuid == FIRMWARE) {
+                if (!firmwareOp || settingsState != SettingsState.READING) return@withConnection
+                val reply = finishSettings() ?: return@withConnection
+                if (result == BluetoothGatt.GATT_SUCCESS && reading?.size == 9) {
+                    reply.success(reading + byteArrayOf(minOf(244, (negotiatedMtu ?: 23) - 3).toByte()))
+                } else reply.error("firmware_read", "Could not read installed firmware. Reconnect and retry.", null)
+                return@withConnection
+            }
             val probe = serviceProbe
             if (characteristic.uuid == SETTINGS && probe != null && settingsState == SettingsState.NOT_READY) {
                 serviceProbe = null

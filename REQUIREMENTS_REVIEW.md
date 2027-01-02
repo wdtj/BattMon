@@ -6,6 +6,30 @@ Reviewed the working tree on 2026-12-18, including uncommitted files, against [t
 
 The latest firmware run passed 71 host tests, including the [adaptive polling tests](BattMonFirmware/test/test_battery_settings/test_monitor_sleep.h). Earlier checks passed 60 Flutter tests and four standalone Kotlin checks. The Kotlin checks run directly because Gradle does not discover their main functions automatically. A Galaxy S9+ and S25 Ultra connected to one Feather and displayed the same saved name after the S9+ refreshed its cached Bluetooth services. Both phones running 1.0.2 showed the same runtime (04:53) as the Feather's USB output. USB confirmed [individual wakes from D0, D1 and D2](#individual-button-wakes-on-2026-12-21). Physical sensor accuracy and power consumption remain open.
 
+## Galaxy S7 active, S21 and Tab A8 support on 2027-01-02
+
+The SM-G891A test uses 1440 × 2560 pixels at a simulated pixel ratio
+of 4 in both orientations. All 65 Flutter tests passed. The APK requires
+API 24 or later. Check the installed Android version, BLE scanning,
+pairing and background alerts on the physical S7 active before sign-off.
+
+The Galaxy S21 5G test simulates 1080 × 2400 and 2400 × 1080 pixels
+at a test pixel ratio of 3. It checks dashboard scrolling, rotation and
+access to both settings pages. All 64 Flutter tests passed. The S21
+can replace either phone in the three-device bench check.
+
+The Flutter dashboard test simulates the 10.5-inch tablet at 1200 × 1920
+and 1920 × 1200 pixels with a test pixel ratio of 1.5. It verifies the
+reading layout, settings access and rotation with a simulated BLE link.
+On the physical tablet, verify pairing,
+rotation during monitoring, background warnings, settings synchronization
+with both phones and reconnection at the 300 s reporting interval.
+The five-link design passed 73 host tests, including directory entries
+for five devices and independent alert acknowledgement after restart.
+Physical verification is limited to two phones and one tablet. Run the
+[three-device check](battmon_app/README.md#three-device-bench-check)
+on hardware and measure draw with three links for both LCD states.
+
 ## Calibration and battery settings follow-up
 
 Run the [USB calibration procedure](Hardware/SENSOR_WIRING.md#feather-calibration-over-usb) on each assembly. Compare the readings with the instruments in both directions. Confirm that an invalid supply rejects a capture, voltage verification still works and cancelling a trial leaves the saved pair intact. Record the spread in counts to review the provisional capture limits. The [calibration tests](BattMonFirmware/test/test_battery_settings/test_calibration.h) use simulated inputs and RAM storage.
@@ -904,7 +928,7 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-008 | Present | The [adaptive polling check](#adaptive-polling-on-2026-12-21) verified extension from 30 to 300 seconds and return to 30 seconds on a sustained load. The [changing-load test](#net-amp-hours-under-load-on-2026-12-29) demonstrated a missed pulse and excess discharge counted after a late switch-on. |
 | BM-009 | Present | BatteryEstimate.h profiles and battery_settings.dart offer flooded, AGM and LiFePO₄. Confirm suitable defaults for the installed bank. |
 | BM-010 | Present | Battery settings show the capacity rating basis and allow overrides for capacity, reserve, charge efficiency and Peukert exponent. Verify defaults, custom presets and readback on a second phone. |
-| BM-011 | Partial | BattMonBle.cpp supports two connections and 500–750 ms advertising. main.dart marks stale reports. Confirm concurrent delivery and radio sleep between events. |
+| BM-011 | Partial | BattMonBle.cpp allows five connections and 500–750 ms advertising. main.dart marks stale reports. Verify simultaneous delivery to both phones and the tablet, and radio sleep between events. |
 | BM-012 | Present | MonitorClock.h bridges monotonic timestamps across planned sleep using elapsed RTC ticks. main.cpp resumes the previous current sample only after checking retained state. Verify long-run timing and Ah. |
 | BM-013 | Present | detectFullCharge checks positive current below tail, voltage, continuity and duration. Tests cover interruptions and one-time synchronization. Pending startup depends on BM-014. |
 | BM-014 | Present | Both phones and USB verified the [known starting point](#confirmed-full-charge-on-2026-12-22) for the same profile and capacity. Pending and rested-voltage starts still need bench checks. |
@@ -920,8 +944,28 @@ Firmware references below are in [src](BattMonFirmware/src/). Android references
 | BM-024 | Present | hoursToFull uses missing Ah and efficiency-adjusted average charging current. Both phones and USB showed 00:37 at +9.36 A. Check the LCD during sustained charging. |
 | BM-025 | Present | battery_presets.dart and BatteryPresets.kt use phone-local storage and exclude starting charge. Verify restart, reuse on a second module and no change before Apply. |
 | BM-026 | Present | ModuleName.h and BattMonBle.cpp store the name and prompt rereads. BattMonBluetooth.kt checks for outdated services on paired phones. Both phones displayed the stored name and factory ID. Flutter tests cover remote rename and reset. Verify live changes, lists and notifications after restart on hardware. |
-| BM-027 | Missing | [BLE firmware updates](SOFTWARE_REQUIREMENTS.md#firmware-updates-planned) are deferred. The current build has two OTA application slots and OTA metadata. The APK update flow, Feather receiver, signature verification and rollback checks remain future work. |
+| BM-027 | Partial | [BLE updates](battmon_app/README.md#firmware-update) use a signed APK asset, inactive-slot verification and deferred trial confirmation. Verify live transfer, loss of power or link, simultaneous clients, startup rollback and recovery on the bench. |
 
 ## Verification follow-up
 
 Use the [firmware tests](BattMonFirmware/test/test_battery_settings/) and [Flutter tests](battmon_app/test/) for regression checks. Register the [standalone Kotlin checks](battmon_app/android/app/src/test/) with the Gradle test runner so a normal unit-test invocation exercises them. Record measured values and agreed tolerances from the acceptance table before declaring hardware acceptance.
+
+
+## OTA preparation on 2027-01-02
+
+The USB installation of Feather build 1 reported ota_0 and restored the
+saved Hall calibration. The Android debug APK bundles build 2. The host
+verifier checked the exact APK asset against the firmware binary and
+public key, and rejected unsigned, truncated and eight modified inputs.
+All 71 Flutter tests passed, including simulated success, rollback,
+declined confirmation, write rejection, current firmware and legacy firmware.
+These checks do not establish that a physical OTA transfer or rollback works.
+
+For the bench check, record the module name, settings, calibration,
+charge and pending alerts. Install from one paired device, verify another
+cannot start a competing update, and check progress with the LCD awake
+and asleep. After restart, compare the reported build with the serial
+`firmware` command, verify gap reporting and reconnect the other devices.
+On a test unit exercise cancellation, timeout, interrupted power, bad
+signature and failed startup. Verify retry, rollback, preserved NVS data
+and USB recovery before accepting BM-027.

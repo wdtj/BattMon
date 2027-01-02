@@ -117,6 +117,7 @@ Future<List<bool?>> _open(
   WidgetTester tester,
   Future<Object?> Function(MethodCall) handler, {
   Listenable? refresh,
+  bool timingOnly = false,
 }) async {
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
     const MethodChannel('battmon/bluetooth'),
@@ -130,7 +131,8 @@ Future<List<bool?>> _open(
       .push<bool>(
         // The form does not need the route builder context.
         MaterialPageRoute<bool>(
-          builder: (_) => BatterySettingsScreen(refresh: refresh),
+          builder: (_) =>
+              BatterySettingsScreen(refresh: refresh, timingOnly: timingOnly),
         ),
       )
       .then(result.add);
@@ -743,7 +745,7 @@ void main() {
       await _tap(tester, 'Load preset');
       await _tap(tester, 'House bank');
       expect(tester.widget<TextField>(_field(2)).controller!.text, isEmpty);
-      expect(tester.widget<TextField>(_field(9)).controller!.text, '120');
+      expect(find.text('Maximum poll interval'), findsNothing);
       expect(writes, 0);
       await _tap(tester, 'Load preset');
       await tester.tap(find.byTooltip('Delete House bank'));
@@ -754,6 +756,40 @@ void main() {
     },
   );
 
+  testWidgets('Timing edits preserve the battery snapshot and revision', (
+    tester,
+  ) async {
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') {
+        return _revisionPacket(12, reserve: 2500);
+      }
+      expect(
+        call.arguments,
+        _revisionPacket(12, reserve: 2500, charge: 65535)..[30] = 120,
+      );
+      return _revisionPacket(13, reserve: 2500, charge: 8240)..[30] = 120;
+    }, timingOnly: true);
+    expect(find.text('Load preset'), findsNothing);
+    await tester.enterText(_field(0), '120');
+    await _tap(tester, 'Save to BattMon');
+    expect(result, [true]);
+  });
+
+  testWidgets('Battery changes retain monitor timing', (tester) async {
+    final result = await _open(tester, (call) async {
+      if (call.method == 'readSettings') return _revisionPacket(3)..[30] = 120;
+      expect(
+        call.arguments,
+        _revisionPacket(3, reserve: 2500, charge: 65535)..[30] = 120,
+      );
+      return _revisionPacket(4, reserve: 2500)..[30] = 120;
+    });
+    expect(find.text('Maximum poll interval'), findsNothing);
+    await tester.enterText(_field(1), '25');
+    await _tap(tester, 'Save to BattMon');
+    expect(result, [true]);
+  });
+
   testWidgets('V5 timing limits round trip without resetting charge', (
     tester,
   ) async {
@@ -763,19 +799,20 @@ void main() {
       writes++;
       expect(call.arguments, _timingPacket(300, 3600, charge: 65535));
       return _timingPacket(300, 3600, charge: 8249);
-    });
-    expect(tester.widget<TextField>(_field(9)).controller!.text, '30');
-    expect(tester.widget<TextField>(_field(10)).controller!.text, '60');
+    }, timingOnly: true);
+    expect(find.byType(TextField), findsNWidgets(2));
+    expect(tester.widget<TextField>(_field(0)).controller!.text, '30');
+    expect(tester.widget<TextField>(_field(1)).controller!.text, '60');
     for (final pair in [('29', '4'), ('301', '3601'), ('30.5', '5.5')]) {
-      await tester.enterText(_field(9), pair.$1);
-      await tester.enterText(_field(10), pair.$2);
+      await tester.enterText(_field(0), pair.$1);
+      await tester.enterText(_field(1), pair.$2);
       await _tap(tester, 'Save to BattMon');
       expect(find.text('Enter 30 to 300 whole seconds.'), findsOneWidget);
       expect(find.text('Enter 5 to 3600 whole seconds.'), findsOneWidget);
       expect(writes, 0);
     }
-    await tester.enterText(_field(9), '300');
-    await tester.enterText(_field(10), '3600');
+    await tester.enterText(_field(0), '300');
+    await tester.enterText(_field(1), '3600');
     await _tap(tester, 'Save to BattMon');
     expect(writes, 1);
     expect(result, [true]);
@@ -903,6 +940,10 @@ void main() {
       await tester.pumpWidget(const MyApp());
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Polling and display');
+      expect(find.byType(TextField), findsNWidgets(2));
+      await tester.pageBack();
       await tester.pumpAndSettle();
       await _tap(tester, 'Battery settings');
       expect(tester.widget<TextField>(_field(1)).controller!.text, '20');

@@ -20,6 +20,7 @@
 #include "../../Common/BattMonAdc.h"
 #include "BatteryEstimate.h"
 #include "BattMonBle.h"
+#include "Ota.h"
 #include "Calibration.h"
 #include "ChargeIntegrator.h"
 #include "ChargeTime.h"
@@ -385,6 +386,10 @@ void verifyVoltage(float referenceVolts) {
 
 /// Called only after a complete line. A successful change requires an immediate poll.
 bool runSerialCommand(const char* input) {
+    if (strcmp(input, "firmware") == 0) {
+        ota::printStatus();
+        return false;
+    }
     if (strcmp(input, "zero confirm") == 0) {
         if (calibration.captureZero(readHallCounts, monitorTimeUs())) {
             Serial.printf("Zero %.3f counts staged. Next: gain <signed reference A>\n",
@@ -446,7 +451,7 @@ bool runSerialCommand(const char* input) {
         Serial.println("Use: set <flooded|agm|lifepo4> <capacity Ah> <charge %>");
     } else if (strcmp(input, "c") != 0) {
         Serial.println("Confirm zero current independently before using zero confirm.");
-        Serial.println("Commands: c, zero confirm, gain <signed A>, apply, abort, verify <meter V>, set <profile> <Ah> <%>");
+        Serial.println("Commands: firmware, c, zero confirm, gain <signed A>, apply, abort, verify <meter V>, set <profile> <Ah> <%>");
     }
     return false;
 }
@@ -724,6 +729,12 @@ void drawScreen() {
     const uint32_t pairingSeconds = battmonBle::pairingSeconds();  // Zero selects the regular page.
     if (recovery.stage != Stage::Normal) {
         drawRecovery();
+    } else if (ota::progress() >= 0) {
+        char text[12];
+        snprintf(text, sizeof(text), "%d%%", ota::progress());
+        drawCentered("Firmware update", 10, 2, ST77XX_CYAN);
+        drawCentered(text, 47, 4);
+        drawCentered("Keep power on", 106, 2);
     } else if (pairingSeconds > 0) {
         const char* name = battmonBle::displayName();
         drawCentered(*name ? name : "Pair with phone", 12, 2, ST77XX_CYAN);
@@ -832,6 +843,11 @@ void updateDisplay(uint32_t now, bool redraw) {
         lastActivityMs = now;
         redraw = true;
     }
+    static int lastProgress = -1;
+    if (lastProgress != ota::progress()) {
+        lastProgress = ota::progress();
+        redraw = true;
+    }
     if (displayAwake && estimate.timing().displayExpired(now, lastActivityMs)) {
         digitalWrite(TFT_BACKLITE, LOW);
         tft.sendCommand(ST77XX_SLPIN);
@@ -931,8 +947,16 @@ PollSchedule::ReportPlan measure(int64_t now, bool settingsChanged, bool buttonW
 }
 }  // namespace
 
+/// Save live counters before switching OTA slots.
+bool checkpointForUpdate() {
+    BatteryEstimate::SleepState snapshot{};
+    const auto now = monitorTimeUs();
+    return !calibration.active() && estimate.prepareSleep(snapshot, now) && charge.checkpoint(now);
+}
+
 /// Restores persisted state and initializes USB, the display, the ADC bus, and BLE.
 void setup() {
+    ota::startBootCheck();
     pinMode(TFT_BACKLITE, OUTPUT);
     digitalWrite(TFT_BACKLITE, LOW);
     digitalWrite(NEOPIXEL_POWER, LOW);

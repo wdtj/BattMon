@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'battmon_report.dart';
 import 'battery_settings.dart';
+import 'firmware_update.dart';
 import 'paired_phones.dart';
 
 /// Starts the BattMon Flutter app.
@@ -97,6 +98,7 @@ class _MonitorScreenState extends State<MonitorScreen>
 
   /// Active monitor settings page, closed when its connection ends.
   MaterialPageRoute<bool>? _settingsRoute;
+  bool _firmwarePage = false;
   final _settingsRefresh = ValueNotifier<int>(0);
 
   // A successful settings change prompts a report on every connected phone.
@@ -194,7 +196,9 @@ class _MonitorScreenState extends State<MonitorScreen>
         });
         // Never carry a settings form or removal confirmation to another monitor.
         final route = _settingsRoute;
-        if ((_status != 'connected' || previousAddress != _selectedAddress) &&
+        final reconnecting = _firmwarePage && _status == 'connecting';
+        if (((_status != 'connected' && !reconnecting) ||
+                previousAddress != _selectedAddress) &&
             route != null &&
             route.isActive) {
           Navigator.of(context).removeRoute(route);
@@ -338,17 +342,20 @@ class _MonitorScreenState extends State<MonitorScreen>
     _stale = false;
   }
 
-  Future<void> _openSettingsPage(Widget page) async {
+  Future<void> _openSettingsPage(
+    Widget page, {
+    String section = 'Battery settings',
+  }) async {
     if (_settingsRoute != null || _status != 'connected') return;
     final route = MaterialPageRoute<bool>(builder: (_) => page);
     _settingsRoute = route;
-    // Only the battery settings form returns true after a verified save.
+    _firmwarePage = page is FirmwareUpdateScreen;
     final saved = await Navigator.of(context).push(route);
+    _firmwarePage = false;
     _settingsRoute = null;
     if (mounted && saved == true) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Battery settings saved on BattMon.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('$section saved on BattMon.')));
     }
   }
 
@@ -668,6 +675,52 @@ class _MonitorScreenState extends State<MonitorScreen>
                       )
                     : null,
               ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                enabled: connected,
+                leading: const Icon(Icons.timer_outlined),
+                title: const Text(
+                  'Polling and display',
+                  style: TextStyle(fontSize: 20),
+                ),
+                subtitle: Text(
+                  connected
+                      ? 'Maximum poll interval and Feather screen timeout'
+                      : 'Connect to edit polling and display.',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: connected
+                    ? () => _openSettingsPage(
+                        BatterySettingsScreen(
+                          refresh: _settingsRefresh,
+                          timingOnly: true,
+                        ),
+                        section: 'Polling and display',
+                      )
+                    : null,
+              ),
+              if (_selectedAddress case final String address when connected)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.system_update_alt),
+                  title: const Text(
+                    'Firmware Update',
+                    style: TextStyle(fontSize: 20),
+                  ),
+                  subtitle: const Text(
+                    'Check the Feather version and install updates',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _openSettingsPage(
+                    FirmwareUpdateScreen(
+                      address: address,
+                      monitor: [
+                        _nicknames[address],
+                        _paired[address] ?? _devices[address] ?? address,
+                      ].whereType<String>().join(' / '),
+                    ),
+                  ),
+                ),
               if (_notificationsEnabled != null)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -804,55 +857,78 @@ class _MonitorScreenState extends State<MonitorScreen>
                   'Charge estimate has an unmeasured gap.',
                   style: messageStyle,
                 ),
-              Card(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _ReadingRow(
-                      'Battery voltage',
-                      _value(reading?.voltage, 'V'),
-                    ),
-                    _ReadingRow(
-                      'Current',
-                      _value(reading?.current, 'A', signed: true),
-                    ),
-                    _ReadingRow(
-                      'Power',
-                      _value(reading?.power, 'W', signed: true),
-                    ),
-                    _ReadingRow('Charge direction', direction),
-                    if (reading?.charge == null)
-                      const _ReadingRow('Charge', 'Estimate pending')
-                    else
-                      _ReadingRow(
-                        reading!.voltageEstimate
-                            ? 'Voltage estimate'
-                            : 'Estimated charge',
-                        _value(reading.charge, '%', places: 1),
-                        chargePercent: reading.charge,
-                        lowCharge: reading.lowChargeWarning,
-                      ),
-                    if (reading?.direction == ChargeDirection.charging)
-                      _ReadingRow(
-                        'Estimated time to full',
-                        reading?.minutesToFull == 0
-                            ? 'Full'
-                            : _duration(reading?.minutesToFull),
-                      )
-                    else
-                      _ReadingRow(
-                        'Estimated runtime',
-                        reading?.reserveReached == true
-                            ? 'Reserve reached'
-                            : _duration(reading?.minutesToReserve),
-                      ),
-                  ],
+              _ReadingPanel([
+                _ReadingRow('Battery voltage', _value(reading?.voltage, 'V')),
+                _ReadingRow(
+                  'Current',
+                  _value(reading?.current, 'A', signed: true),
                 ),
-              ),
+                _ReadingRow('Power', _value(reading?.power, 'W', signed: true)),
+                _ReadingRow('Charge direction', direction),
+                if (reading?.charge == null)
+                  const _ReadingRow('Charge', 'Estimate pending')
+                else
+                  _ReadingRow(
+                    reading!.voltageEstimate
+                        ? 'Voltage estimate'
+                        : 'Estimated charge',
+                    _value(reading.charge, '%', places: 1),
+                    chargePercent: reading.charge,
+                    lowCharge: reading.lowChargeWarning,
+                  ),
+                if (reading?.direction == ChargeDirection.charging)
+                  _ReadingRow(
+                    'Estimated time to full',
+                    reading?.minutesToFull == 0
+                        ? 'Full'
+                        : _duration(reading?.minutesToFull),
+                  )
+                else
+                  _ReadingRow(
+                    'Estimated runtime',
+                    reading?.reserveReached == true
+                        ? 'Reserve reached'
+                        : _duration(reading?.minutesToReserve),
+                  ),
+              ]),
             ],
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Keep electrical readings together and charge information together.
+class _ReadingPanel extends StatelessWidget {
+  const _ReadingPanel(this.readings);
+
+  final List<Widget> readings;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget card(List<Widget> rows) => Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: rows,
+      ),
+    );
+
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final scale = MediaQuery.textScalerOf(context).scale(20) / 20;
+        if (bounds.maxWidth < 900 || bounds.maxWidth < 900 * scale) {
+          return card(readings);
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: card(readings.sublist(0, 3))),
+            const SizedBox(width: 12),
+            Expanded(child: card(readings.sublist(3))),
+          ],
+        );
+      },
     );
   }
 }

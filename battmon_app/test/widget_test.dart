@@ -87,6 +87,71 @@ Map<String, Object> _alert(
 /// Each widget test uses its `tester` to drive Flutter and intercept Android
 /// events. Stream listeners ignore the unused subscription arguments.
 void main() {
+  for (final (model, portrait, ratio) in [
+    ('Galaxy S7 active SM-G891A', const Size(1440, 2560), 4.0),
+    ('Galaxy S21', const Size(1080, 2400), 3.0),
+  ]) {
+    testWidgets('$model keeps readings and settings accessible on rotation', (
+      tester,
+    ) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = ratio;
+      tester.view.physicalSize = portrait;
+      final calls = <String>[];
+      await _connected(tester, calls: calls);
+      expect(find.text('Battery voltage').hitTestable(), findsOneWidget);
+      tester.view.physicalSize = portrait.flipped;
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Estimated runtime'));
+      await tester.pumpAndSettle();
+      expect(find.text('Estimated runtime').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('Battery settings').hitTestable(), findsOneWidget);
+      tester.view.physicalSize = portrait;
+      await tester.pumpAndSettle();
+      expect(find.text('Polling and display').hitTestable(), findsOneWidget);
+      expect(calls, isNot(contains('disconnect')));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('Galaxy Tab A8 rotates with live readings and settings intact', (
+    tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.devicePixelRatio = 1.5;
+    tester.view.physicalSize = const Size(1200, 1920);
+    final calls = <String>[];
+    await _connected(tester, calls: calls);
+    final voltage = find.text('Battery voltage');
+    final direction = find.text('Charge direction');
+    expect(
+      tester.getTopLeft(direction).dy,
+      greaterThan(tester.getTopLeft(voltage).dy),
+    );
+    tester.view.physicalSize = const Size(1920, 1200);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(direction).dx,
+      greaterThan(tester.getTopLeft(voltage).dx),
+    );
+    expect(find.text('98.7 %').hitTestable(), findsOneWidget);
+    expect(find.text('Estimated runtime').hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    expect(find.text('Polling and display').hitTestable(), findsOneWidget);
+    tester.view.physicalSize = const Size(1200, 1920);
+    await tester.pumpAndSettle();
+    expect(find.text('Battery settings').hitTestable(), findsOneWidget);
+    expect(calls, isNot(contains('disconnect')));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   const directory = {
     'revision': 0xff000001,
     'phones': [
@@ -421,6 +486,11 @@ void main() {
       expect(find.textContaining('Notifications off'), findsNothing);
       await tester.tap(find.byTooltip('Settings'));
       await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Allowed in Android settings'),
+        100,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('Allowed in Android settings'), findsOneWidget);
       events.success(_alert('lowCharge', 6, active: true, missed: false));
       await tester.pump(const Duration(milliseconds: 400));

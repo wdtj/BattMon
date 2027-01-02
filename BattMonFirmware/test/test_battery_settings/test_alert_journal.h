@@ -11,7 +11,34 @@ using fixture::AlertJournal;
 constexpr AlertJournal::Address phones[] = {
     {{1, 2, 3, 4, 5, 6}},
     {{1, 2, 3, 4, 5, 7}},
+    {{1, 2, 3, 4, 5, 8}},
+    {{1, 2, 3, 4, 5, 9}},
+    {{1, 2, 3, 4, 5, 10}},
 };
+
+void test_fifth_device_keeps_pending_alert_after_others_acknowledge() {
+    AlertJournal journal;
+    TEST_ASSERT_TRUE(journal.restore());
+    TEST_ASSERT_TRUE(journal.setPeers(phones, 5));
+    TEST_ASSERT_TRUE(journal.update(1));
+    uint32_t ids[3]{};
+    TEST_ASSERT_TRUE(journal.pending(phones[4].bytes, ids));
+    const uint32_t alert = ids[0];
+    TEST_ASSERT_NOT_EQUAL(0, alert);
+    for (size_t i = 0; i < 4; ++i) {
+        TEST_ASSERT_TRUE(journal.acknowledge(phones[i].bytes, ids));
+    }
+    TEST_ASSERT_TRUE(journal.update(0));
+    AlertJournal restored;
+    TEST_ASSERT_TRUE(restored.restore());
+    for (size_t i = 0; i < 5; ++i) {
+        TEST_ASSERT_TRUE(restored.pending(phones[i].bytes, ids));
+        TEST_ASSERT_EQUAL_UINT32(i == 4 ? alert : 0, ids[0]);
+    }
+    TEST_ASSERT_TRUE(restored.acknowledge(phones[4].bytes, ids));
+    TEST_ASSERT_TRUE(restored.pending(phones[4].bytes, ids));
+    TEST_ASSERT_EQUAL_UINT32(0, ids[0]);
+}
 
 void test_alerts_persist_independently_per_phone_and_type() {
     AlertJournal journal;
@@ -160,6 +187,7 @@ void test_alert_journal_retries_failed_events_and_acks() {
 
 void runAlertJournalTests() {
     RUN_TEST(test_alerts_persist_independently_per_phone_and_type);
+    RUN_TEST(test_fifth_device_keeps_pending_alert_after_others_acknowledge);
     RUN_TEST(test_recurrence_coalesces_and_stale_ack_cannot_clear_it);
     RUN_TEST(test_new_bond_gets_active_only_and_removed_bond_loses_pending);
     RUN_TEST(test_offline_removal_recovers_after_interrupted_journal_write);

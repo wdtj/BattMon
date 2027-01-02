@@ -319,7 +319,13 @@ String _decimal(double value) =>
 
 /// Edits the battery settings stored on the connected BattMon.
 class BatterySettingsScreen extends StatefulWidget {
-  const BatterySettingsScreen({super.key, this.refresh});
+  const BatterySettingsScreen({
+    super.key,
+    this.refresh,
+    this.timingOnly = false,
+  });
+
+  final bool timingOnly;
 
   /// Hints from the connected monitor or a return to the foreground.
   final Listenable? refresh;
@@ -678,7 +684,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
           settings.criteria ?? (live.criteria == null ? null : _off),
           settings.alerts ?? live.alerts,
           settings.chargeLimits ?? live.chargeLimits,
-          settings.timing ?? live.timing,
+          live.timing,
           // Older presets used fixed factors for their own profile.
           settings.factors ??
               (live.version >= 7 ? _profileFactors(settings.profile) : null),
@@ -779,7 +785,11 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     // Snapshot of the validated settings for this build.
     final saved = _saved;
     return Scaffold(
-      appBar: AppBar(title: const Text('Battery settings')),
+      appBar: AppBar(
+        title: Text(
+          widget.timingOnly ? 'Polling and display' : 'Battery settings',
+        ),
+      ),
       body: SafeArea(
         child: _error != null
             ? ListView(
@@ -818,7 +828,11 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                           child: _changeNotice(theme),
                         ),
                       ),
-                    Expanded(child: _form(saved, theme)),
+                    Expanded(
+                      child: widget.timingOnly
+                          ? _timingForm(saved)
+                          : _form(saved, theme),
+                    ),
                   ],
                 ),
               ),
@@ -850,6 +864,89 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
               ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _timingForm(_Settings saved) {
+    if (saved.timing == null || saved.profile == _unconfigured) {
+      return ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          Text(
+            saved.timing == null
+                ? 'Update the Feather firmware to change polling and display settings.'
+                : 'Configure the battery in Battery settings before changing polling and display.',
+          ),
+        ],
+      );
+    }
+    // Poll interval and display timeout in whole seconds.
+    final timing = (
+      maxPollSeconds: _parse(_maxPoll.text, 0, 30, 300) ?? 0,
+      displaySeconds: _parse(_displayTimeout.text, 0, 5, 3600) ?? 0,
+    );
+
+    Future<void> submit() async {
+      FocusScope.of(context).unfocus();
+      if (!_validTiming(timing)) {
+        setState(() => _showErrors = true);
+        return;
+      }
+      // The Feather accepts one revisioned snapshot for both pages.
+      await _save(
+        _Settings(
+          saved.version,
+          saved.profile,
+          saved.capacity,
+          saved.reserve,
+          _keepCharge,
+          saved.criteria,
+          saved.alerts,
+          saved.chargeLimits,
+          timing,
+          saved.factors,
+          revision: saved.revision,
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _field(
+            _maxPoll,
+            'Maximum poll interval',
+            'seconds',
+            helper: 'During idle periods, longer intervals save power but can delay reconnection. The Feather still measures every 30 seconds.',
+            error: timing.maxPollSeconds == 0
+                ? 'Enter 30 to 300 whole seconds.'
+                : null,
+          ),
+          _field(
+            _displayTimeout,
+            'Feather display timeout',
+            'seconds',
+            helper: 'The screen sleeps after this much inactivity. Press any Feather button to wake it.',
+            error: timing.displaySeconds == 0
+                ? 'Enter 5 to 3600 whole seconds.'
+                : null,
+          ),
+
+          const SizedBox(height: 24),
+          FilledButton(
+            onPressed: _canSave ? submit : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Text(
+                _saving ? 'Saving…' : 'Save to BattMon',
+                style: const TextStyle(fontSize: 18),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -888,13 +985,6 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
     final voltage = automatic ? _parse(_voltage.text, 3, 1, 18000) : 0;
     // Exclusive current limit in mA, zero when disabled and null if invalid.
     final tail = automatic ? _parse(_tail.text, 3, 1, 100000) : 0;
-    // Poll interval and display timeout in whole seconds.
-    final timing = saved.timing == null
-        ? null
-        : (
-            maxPollSeconds: _parse(_maxPoll.text, 0, 30, 300) ?? 0,
-            displaySeconds: _parse(_displayTimeout.text, 0, 5, 3600) ?? 0,
-          );
     final chargeLimits = saved.chargeLimits == null
         ? null
         : (
@@ -916,8 +1006,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
 
     Future<void> submit({required bool preset}) async {
       FocusScope.of(context).unfocus();
-      if ((timing != null && !_validTiming(timing)) ||
-          invalidChargeLimits ||
+      if (invalidChargeLimits ||
           invalidAlerts ||
           invalidFactors ||
           profile == null ||
@@ -960,7 +1049,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
             : (voltageMv: voltage, tailMa: tail, seconds: seconds),
         alerts,
         chargeLimits,
-        timing,
+        saved.timing,
         portablePreset ? null : factors,
         revision: preset ? null : saved.revision,
       );
@@ -1240,28 +1329,6 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
                   : null,
             ),
           ],
-          if (timing != null) ...[
-            const Divider(height: 32),
-            Text('Polling and display', style: theme.textTheme.titleLarge),
-            _field(
-              _maxPoll,
-              'Maximum poll interval',
-              'seconds',
-              helper: 'The minimum is 30 seconds. After steady idle, longer intervals can delay alerts and miss short events.',
-              error: timing.maxPollSeconds == 0
-                  ? 'Enter 30 to 300 whole seconds.'
-                  : null,
-            ),
-            _field(
-              _displayTimeout,
-              'Feather display timeout',
-              'seconds',
-              helper: 'The screen sleeps after this much inactivity. If disconnected, press any Feather button to wake it before reconnecting.',
-              error: timing.displaySeconds == 0
-                  ? 'Enter 5 to 3600 whole seconds.'
-                  : null,
-            ),
-          ],
           const SizedBox(height: 24),
           OutlinedButton.icon(
             onPressed: _saving || _presetBusy
@@ -1393,7 +1460,7 @@ class _BatterySettingsScreenState extends State<BatterySettingsScreen> {
         ),
         textInputAction:
             controller ==
-                (_saved?.timing != null
+                (widget.timingOnly
                     ? _displayTimeout
                     : _saved?.chargeLimits != null
                     ? _chargeMargin
